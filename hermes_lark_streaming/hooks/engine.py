@@ -12,7 +12,7 @@ import re
 import shutil
 import tempfile
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from .locators import Site
@@ -133,7 +133,14 @@ class Status:
 class Engine:
     def __init__(self, root: Path, table: Sequence[Injection] = INJECTIONS) -> None:
         self.root = root
-        self.table = tuple(table)
+        # Hermes extracted background delivery from run_turn into its own mixin.
+        # Resolve the declared layout per target root, never the serving checkout.
+        self.table = tuple(
+            replace(item, file=item.moved_to)
+            if item.moved_to is not None and (root / item.moved_to).is_file()
+            else item
+            for item in table
+        )
 
     def path(self, relative: str) -> Path:
         return self.root / relative

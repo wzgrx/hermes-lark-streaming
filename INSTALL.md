@@ -39,7 +39,7 @@ Hermes 保持纯上游,不带本地提交;本插件的行为全部在插件内:�
 
 ```bash
 hermes gateway stop
-"$HERMES_LAUNCHER" --run-module hermes_lark_streaming uninstall   # 还原被注入的 5 个文件
+"$HERMES_LAUNCHER" --run-module hermes_lark_streaming uninstall   # 还原当前版本注入过的文件
 hermes update --no-gateway-restart
 hermes pm install
 "$HERMES_LAUNCHER" --run-module hermes_lark_streaming verify      # 锚点变化时在这里失败,不会写入任何文件
@@ -58,3 +58,13 @@ hermes gateway restart
 ```
 
 `uninstall` 只移除带标记的注入块;`restore` 在标记损坏时才用 `.hermes_lark.bak` 备份还原。从 0.21.x 升级见 [docs/MIGRATION.md](docs/MIGRATION.md)。
+
+
+### Hermes background mixin layout
+
+Recent Hermes main extracts background delivery to `gateway/run_background.py`.
+The declarative BG_DELIVER entry declares that destination; the engine resolves
+the layout against the selected target root. Older hosts keep run_turn.py.
+Verify still requires the anchor, and uninstall strips old markers from the
+remaining turn module as well as the extracted file. Do not skip the background
+hook to make a failed compatibility check pass.

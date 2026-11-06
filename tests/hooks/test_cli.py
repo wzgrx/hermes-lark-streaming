@@ -10,7 +10,7 @@ from hermes_lark_streaming import __main__ as entrypoint
 from hermes_lark_streaming.hooks import cli, locate
 from hermes_lark_streaming.hooks.table import INJECTIONS
 
-from .conftest import FILES
+from .conftest import FILES, HERMES_SOURCE
 
 
 def run(capsys: pytest.CaptureFixture[str], *argv: str) -> tuple[int, str]:
@@ -102,7 +102,9 @@ def test_load_hermes_environment_uses_active_home(monkeypatch: pytest.MonkeyPatc
 
 
 def test_table_files_are_what_the_cli_touches() -> None:
-    assert set(FILES) == {i.file for i in INJECTIONS}
+    assert set(FILES) == {
+        i.moved_to if i.moved_to and (HERMES_SOURCE / i.moved_to).is_file() else i.file for i in INJECTIONS
+    }
 
 
 class TestEntrypoint:

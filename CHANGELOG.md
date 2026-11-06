@@ -1,5 +1,14 @@
 # 更新记录
 
+
+## 1.15.2 - 2026-11-06
+
+- Publish the reviewed completion-wrapper anchor and per-target background-mixin layout support.
+- Keep both current and legacy Hermes layouts removable and fail closed on missing anchors.
+- Reconcile upstream 0.14.0 history without replacing the maintained UI, Footer, accounts or ledger.
+- Upstream PR115's config cache and issue82's approval/review routing already have fork implementations.
+- The upstream native adapter is reviewed, not silently activated. See docs/UPSTREAM-SYNC-20261106.md.
+
 ## [1.15.1] - 2026-10-16
 
 适配 Hermes v0.22.1+321(6206f89)的后台子代理汇总:

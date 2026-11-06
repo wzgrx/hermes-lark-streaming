@@ -11,10 +11,9 @@ from unittest.mock import MagicMock
 import pytest
 
 from hermes_lark_streaming.hooks.engine import Engine
-from hermes_lark_streaming.hooks.table import INJECTIONS
 
 HERMES_SOURCE = Path(os.environ.get("HERMES_MODULAR_SOURCE", Path.home() / ".hermes/hermes-agent"))
-FILES = sorted({i.file for i in INJECTIONS})
+FILES = sorted(Engine(HERMES_SOURCE).files)
 
 
 def indented(builder: Callable[[], list[str]], indent: str = "    ") -> str:

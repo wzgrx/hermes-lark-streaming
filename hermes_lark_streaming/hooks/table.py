@@ -32,6 +32,7 @@ class Injection:
     snippet: Callable[[], list[str]]
     bridge: tuple[str, ...]
     optional: bool = False
+    moved_to: str | None = None
 
     @property
     def begin(self) -> str:
@@ -60,7 +61,10 @@ INJECTIONS: tuple[Injection, ...] = (
     Injection(
         "COMPLETE",
         GATEWAY_TURN,
-        (Before("return await self._hmwa_deliver_turn_response("),),
+        (
+            Before("return await self._deliver_turn_response_then_limit_offer("),
+            Before("return await self._hmwa_deliver_turn_response("),
+        ),
         snippets.complete,
         ("on_message_completed_wait", "on_message_needs_text_fallback"),
     ),
@@ -149,6 +153,7 @@ INJECTIONS: tuple[Injection, ...] = (
         (AfterAssign("(images, text_content)"),),
         snippets.bg_deliver,
         ("on_background_deliver",),
+        moved_to="gateway/run_background.py",
     ),
     Injection(
         "CRON_DELIVER",
@@ -160,16 +165,28 @@ INJECTIONS: tuple[Injection, ...] = (
     ),
     # Hermes' own plain notices (busy acks, memory recall, process receipts) become lines in the running card
     Injection(
-        "OUTBOUND_SEND", FEISHU_ADAPTER, (FuncBody("send"),), snippets.outbound_send, ("on_outbound_text",),
+        "OUTBOUND_SEND",
+        FEISHU_ADAPTER,
+        (FuncBody("send"),),
+        snippets.outbound_send,
+        ("on_outbound_text",),
         optional=True,
     ),
     Injection(
-        "OUTBOUND_EDIT", FEISHU_ADAPTER, (FuncBody("edit_message"),), snippets.outbound_edit, ("on_outbound_edit",),
+        "OUTBOUND_EDIT",
+        FEISHU_ADAPTER,
+        (FuncBody("edit_message"),),
+        snippets.outbound_edit,
+        ("on_outbound_edit",),
         optional=True,
     ),
     Injection(
-        "OUTBOUND_DELETE", FEISHU_ADAPTER, (FuncBody("delete_message"),), snippets.outbound_delete,
-        ("on_outbound_delete",), optional=True,
+        "OUTBOUND_DELETE",
+        FEISHU_ADAPTER,
+        (FuncBody("delete_message"),),
+        snippets.outbound_delete,
+        ("on_outbound_delete",),
+        optional=True,
     ),
 )
 
