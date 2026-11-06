@@ -1,6 +1,6 @@
 # 安装与更新
 
-需要 Hermes ≥ 0.21.3(模块化网关)、Python ≥ 3.11。Hermes 的包管理器为每代依赖建独立环境,请通过托管插件安装,不要只装进 `venv`。
+需要 Hermes ≥ 0.22.5(包含 run_turn_progress.py 的模块化网关)、Python ≥ 3.11。Hermes 的包管理器为每代依赖建独立环境,请通过托管插件安装,不要只装进 `venv`。
 
 ## 安装
 
@@ -68,3 +68,11 @@ the layout against the selected target root. Older hosts keep run_turn.py.
 Verify still requires the anchor, and uninstall strips old markers from the
 remaining turn module as well as the extracted file. Do not skip the background
 hook to make a failed compatibility check pass.
+
+
+### Verified host matrix (1.15.2)
+
+CI tests main and the exact reviewed pre/post-upgrade hosts 717447e4217 and
+90d6b98fd86. The September 0.21.x tags lacked run_turn_progress.py and were
+incorrectly retained in the old matrix; they are not supported by this fork's
+current hook table. This corrects the support claim, not a skipped regression.
