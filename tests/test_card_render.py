@@ -149,6 +149,16 @@ def test_details_panel_after_the_footer():
         assert needle in text
 
 
+def test_quota_status_remains_visible_without_fabricating_a_window():
+    section = Section("accounts", "Go · 订阅与额度", (Metric("5小时", "未知"),),
+                      notes=("a2212", "查询失败 · HTTP 403"), layout="bars")
+    details = render_final(done_view(sections=(section,)))["body"]["elements"][-1]
+    assert details["tag"] == "collapsible_panel" and "额度" in title(details)
+    text = dumps(details)
+    assert "a2212" in text and "HTTP 403" in text
+    assert "未知" not in text and "5小时" not in text and "0%" not in text
+
+
 def test_unknown_values_are_not_shown():
     section = Section(
         "accounts", "订阅",

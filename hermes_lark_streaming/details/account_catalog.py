@@ -9,7 +9,7 @@ from typing import Any
 
 # Keys and products are intentionally separate from the inference-provider IDs.
 ENDPOINTS = {
-    "opencode-go": "https://opencode.ai/zen/go/v1/usage",
+    "opencode-go": "https://opencode.ai/inference/go/v1/usage",
     "deepseek": "https://api.deepseek.com/user/balance",
     "openrouter": "https://openrouter.ai/api/v1/key",
     "openrouter-credits": "https://openrouter.ai/api/v1/credits",

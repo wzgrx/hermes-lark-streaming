@@ -103,7 +103,8 @@ def fetch_account(account: Account, key: str) -> dict[str, Any]:
         },
     )
     try:
-        with urllib.request.build_opener(_NoRedirect()).open(request, timeout=4) as response:
+        timeout = 8 if account.provider == "opencode-go" else 4
+        with urllib.request.build_opener(_NoRedirect()).open(request, timeout=timeout) as response:
             raw = response.read(65537)
             if len(raw) > 65536:
                 return {**result, "status": "unavailable", "error_type": "ResponseTooLarge"}

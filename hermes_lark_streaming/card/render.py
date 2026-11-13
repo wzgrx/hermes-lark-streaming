@@ -629,8 +629,8 @@ def _section_elements(section: Section, columns: int) -> list[dict[str, Any]]:
         # its windows by their own names, so every bar still starts at the same x.
         split = [m.label.rsplit(" · ", 1) if " · " in m.label else ["", m.label] for m in section.metrics]
         names = [_wide(window) for _account, window in split]
-        width = max(len(n) for n in names)
-        value_width = max(len(m.value) for m in section.metrics)
+        width = max((len(n) for n in names), default=0)
+        value_width = max((len(m.value) for m in section.metrics), default=0)
         lines, current = [], None
         for m, (account, window), name in zip(section.metrics, split, names, strict=True):
             if account and account != current:
@@ -644,7 +644,7 @@ def _section_elements(section: Section, columns: int) -> list[dict[str, Any]]:
             hint = f" {grey('· ' + esc(m.hint))}" if m.hint else ""
             lines.append(f"{emoji} **{esc(m.label)}**{pad} {bar}{vpad}{_value(m, colour=True)}{hint}")
         note = _note([section.title.replace(" · 订阅与额度", ""), *section.notes])
-        text = "\n".join(lines) + (f"\n{note}" if note else "")
+        text = "\n".join([*lines, *([note] if note else [])])
         return [_markdown(Bi.same(text), "notation")]
     for heading, metrics in _groups(section).items():
         emoji = _ROW_EMOJI.get(heading, "")
@@ -660,7 +660,10 @@ def details_element(view: TurnView, opts: RenderOptions) -> dict[str, Any] | Non
         return None
     parts: list[list[dict[str, Any]]] = []
     names: list[str] = []
-    sections = [s for s in (known(s) for s in view.sections) if s.metrics]
+    # A scoped quota query can be slow or fail. Keep its status visible without
+    # inventing a numeric window; other note-only sections remain hidden.
+    sections = [s for s in (known(s) for s in view.sections)
+                if s.metrics or (s.key == "accounts" and s.layout == "bars" and s.notes)]
     columns = max((len(g) for s in sections if s.layout != "bars" for g in _groups(s).values()), default=0)
     for section in sections:
         parts.append(_section_elements(section, columns))

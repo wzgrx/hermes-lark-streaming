@@ -13,6 +13,11 @@ from hermes_lark_streaming.details.providers import canonical_provider, short_na
         ("custom:opendesign", None, "opendesign"),
         ("opencode-go", "https://opencode.ai/zen/go/v1", "opencode-go"),
         ("custom", "https://opencode.ai/zen/go/v1", "opencode-go"),
+        ("custom", "https://opencode.ai/inference/go/openai/v1", "opencode-go"),
+        ("custom:openai", "https://opencode.ai/inference/go/anthropic/v1", "opencode-go"),
+        ("custom", "https://opencode.ai/inference/go/google/v1beta", "opencode-go"),
+        ("custom", "https://opencode.ai/inference/go-plus/v1", "custom"),
+        ("custom", "https://opencode.ai/inference/openai/v1", "custom"),
         ("custom:local-qwen38", "http://127.0.0.1:8080/v1", "local-qwen38"),
         ("deepseek", "https://api.deepseek.com", "deepseek"),
         ("custom", "https://evil.example/amr-link.open-design.ai/v1", "custom"),  # the host decides, not the path

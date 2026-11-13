@@ -27,6 +27,7 @@ from ..card.model import Footer, Phase, TodoItem
 from ..card.static import render_recovered
 from ..config import ConfigSource, hermes_home
 from ..details import DetailsCollector, DetailsConfig, TurnTelemetry, observe_history
+from ..details.account_catalog import ENDPOINTS
 from ..details.pool import Bench, bench_info, pool_route, pool_status
 from ..details.providers import short_name, with_canonical_provider
 from ..details.sections.usage import error_kind
@@ -581,7 +582,7 @@ class Controller:
             key = os.environ.get(str(row["key_env"]), "")
             if not key:
                 continue
-            request = urllib.request.Request("https://opencode.ai/zen/go/v1/usage",
+            request = urllib.request.Request(ENDPOINTS["opencode-go"],
                                              headers={"Authorization": f"Bearer {key}", "Accept": "application/json"})
             try:
                 with urllib.request.urlopen(request, timeout=15) as response:

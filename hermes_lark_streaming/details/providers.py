@@ -14,6 +14,7 @@ from urllib.parse import urlparse
 _GATEWAYS: tuple[tuple[str, str, str], ...] = (
     ("amr-link.open-design.ai", "", "opendesign"),
     ("opencode.ai", "/zen/go", "opencode-go"),
+    ("opencode.ai", "/inference/go", "opencode-go"),
 )
 
 # Short names for the footer's route chip.
@@ -36,7 +37,7 @@ def canonical_provider(provider: Any, base_url: Any) -> str:
         if parsed is not None:
             host, path = (parsed.hostname or "").lower(), parsed.path or ""
             for gateway, prefix, product in _GATEWAYS:
-                if host == gateway and path.startswith(prefix):
+                if host == gateway and (not prefix or path == prefix or path.startswith(prefix + "/")):
                     return product
     if not isinstance(provider, str):
         return ""

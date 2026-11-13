@@ -217,6 +217,7 @@ def test_raw_errors_and_secrets_are_not_reported(monkeypatch):
 @pytest.mark.parametrize(
     ("provider", "secret", "expected_suffix", "raw_auth"),
     [
+        ("opencode-go", "go-fixture", "/inference/go/v1/usage", False),
         ("minimax", "sk-api-fixture", "/account/query_balance", False),
         ("minimax", "plan-fixture", "/v1/token_plan/remains", False),
         ("minimax-cn", "sk-api-fixture", "/account/query_balance", False),

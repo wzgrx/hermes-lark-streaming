@@ -1,6 +1,11 @@
 # 更新记录
 
 
+## 1.15.3 - 2026-11-13
+
+- 使用 OpenCode Go 当前额度接口，识别新版推理地址，并给额度接口留出独立的网络超时。
+- 当前订阅的额度查询未完成或失败时，保留折叠区块和状态提示，不用 0% 代替缺失值。
+
 ## 1.15.2 - 2026-11-06
 
 - Publish the reviewed completion-wrapper anchor and per-target background-mixin layout support.
