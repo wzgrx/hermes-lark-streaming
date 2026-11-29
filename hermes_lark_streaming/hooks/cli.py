@@ -30,10 +30,15 @@ def load_hermes_environment() -> None:
     loader.load_hermes_dotenv(hermes_home=locate.hermes_home())
 
 
-def _engine(root: Path | None) -> Engine | None:
+def _engine(root: Path | None, feishu_root: Path | None = None) -> Engine | None:
     try:
-        return Engine(locate.find_root(root))
-    except locate.LayoutError as exc:
+        # An explicit test/code root never falls through to the user's plugin.
+        if root is None and feishu_root is None:
+            installed = locate.hermes_home() / "plugins/feishu"
+            if (installed / "adapter.py").is_file():
+                feishu_root = installed
+        return Engine(locate.find_root(root), feishu_root=feishu_root)
+    except (locate.LayoutError, PatchError, OSError) as exc:
         print(f"Error: {exc}")
         return None
 
@@ -126,8 +131,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="hermes_lark_streaming", add_help=True)
     parser.add_argument("command", choices=COMMANDS)
     parser.add_argument("--root", type=Path, default=None, help="Hermes code root (default: auto-detect)")
+    parser.add_argument("--feishu-root", type=Path, default=None,
+                        help="Extracted Feishu platform plugin root; default uses the installed plugin")
     args = parser.parse_args(list(sys.argv[1:] if argv is None else argv))
-    engine = _engine(args.root)
+    engine = _engine(args.root, args.feishu_root)
     if engine is None:
         return 1
     return _HANDLERS[args.command](engine)

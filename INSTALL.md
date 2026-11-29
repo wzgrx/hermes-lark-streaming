@@ -76,3 +76,23 @@ CI tests main and the exact reviewed pre/post-upgrade hosts 717447e4217 and
 90d6b98fd86. The September 0.21.x tags lacked run_turn_progress.py and were
 incorrectly retained in the old matrix; they are not supported by this fork's
 current hook table. This corrects the support claim, not a skipped regression.
+
+### 官方独立飞书平台（1.15.4）
+
+新版 Hermes 把原 `plugins/platforms/feishu/adapter.py` 移到官方托管插件
+`feishu`。更新核心前保留凭据，更新后先按 Hermes 的官方迁移/安装流程确认
+`hermes plugins doctor feishu --ci` 通过，再验证和安装 Card。
+
+默认托管 CLI 会定位当前 Hermes home 的 `plugins/feishu/adapter.py`。对显式
+候选源码，必须同时传入相应候选平台插件根目录：
+
+```bash
+hermes --run-module hermes_lark_streaming verify --root /PATH/TO/HERMES --feishu-root /PATH/TO/FEISHU
+hermes --run-module hermes_lark_streaming install --root /PATH/TO/HERMES --feishu-root /PATH/TO/FEISHU
+```
+
+21 个钩子仍完整：18 个核心/定时钩子加 3 个实际飞书收发钩子。不要仅凭核心
+18 个钩子通过就声明完整迁移。卸载也走相同根目录，恢复独立插件原文；不要在核心中
+重建已移除的飞书目录。旧版仍内置适配器时保留原布局支持。
+开发测试使用 `HERMES_MODULAR_SOURCE` 和 `HERMES_FEISHU_SOURCE` 指向审核过的
+真实候选源码，测试只操作临时副本。

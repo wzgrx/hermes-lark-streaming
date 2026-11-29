@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import os
 import shutil
 from pathlib import Path
 from types import SimpleNamespace
@@ -71,7 +72,11 @@ def test_current_hermes_files_survive_install_even_if_already_hooked(tmp_path: P
     root = tmp_path / "live"
     for rel in FILES:
         (root / rel).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(HERMES_SOURCE / rel, root / rel)
+        shutil.copy2(
+            Engine(HERMES_SOURCE, feishu_root=Path(os.environ["HERMES_FEISHU_SOURCE"])
+                   if "HERMES_FEISHU_SOURCE" in os.environ else None).path(rel),
+            root / rel,
+        )
     clean = {rel: strip_blocks(text) for rel, text in read_all(root).items()}
     eng = Engine(root)
     eng.install()

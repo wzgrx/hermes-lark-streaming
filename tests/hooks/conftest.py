@@ -13,7 +13,9 @@ import pytest
 from hermes_lark_streaming.hooks.engine import Engine
 
 HERMES_SOURCE = Path(os.environ.get("HERMES_MODULAR_SOURCE", Path.home() / ".hermes/hermes-agent"))
-FILES = sorted(Engine(HERMES_SOURCE).files)
+FEISHU_SOURCE = Path(os.environ["HERMES_FEISHU_SOURCE"]) if "HERMES_FEISHU_SOURCE" in os.environ else None
+SOURCE_ENGINE = Engine(HERMES_SOURCE, feishu_root=FEISHU_SOURCE)
+FILES = sorted(SOURCE_ENGINE.files)
 
 
 def indented(builder: Callable[[], list[str]], indent: str = "    ") -> str:
@@ -28,7 +30,7 @@ def hermes_source(tmp_path: Path) -> Path:
     root = tmp_path / "hermes"
     for rel in FILES:
         (root / rel).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(HERMES_SOURCE / rel, root / rel)
+        shutil.copy2(SOURCE_ENGINE.path(rel), root / rel)
     Engine(root).uninstall()
     return root
 

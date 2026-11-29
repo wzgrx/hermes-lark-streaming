@@ -16,7 +16,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from .locators import Site
-from .table import INJECTIONS, MARKER_PREFIX, Injection
+from .table import FEISHU_ADAPTER, INJECTIONS, MARKER_PREFIX, Injection
 
 BACKUP_SUFFIX = ".hermes_lark.bak"
 _MARKER_RE = re.compile(rf"^# {MARKER_PREFIX}_([A-Z_]+)_(BEGIN|END)$")
@@ -131,8 +131,18 @@ class Status:
 
 
 class Engine:
-    def __init__(self, root: Path, table: Sequence[Injection] = INJECTIONS) -> None:
+    def __init__(
+        self, root: Path, table: Sequence[Injection] = INJECTIONS, *, feishu_root: Path | None = None
+    ) -> None:
         self.root = root
+        self.feishu_adapter: Path | None = None
+        if feishu_root is not None:
+            platform_root = feishu_root.resolve(strict=True)
+            adapter = platform_root / "adapter.py"
+            if (not adapter.is_file() or adapter.is_symlink()
+                    or not adapter.resolve().is_relative_to(platform_root)):
+                raise PatchError("Expected a regular adapter.py in the explicit Feishu plugin root")
+            self.feishu_adapter = adapter
         # Hermes extracted background delivery from run_turn into its own mixin.
         # Resolve the declared layout per target root, never the serving checkout.
         self.table = tuple(
@@ -143,6 +153,8 @@ class Engine:
         )
 
     def path(self, relative: str) -> Path:
+        if relative == FEISHU_ADAPTER and self.feishu_adapter is not None:
+            return self.feishu_adapter
         return self.root / relative
 
     @property
