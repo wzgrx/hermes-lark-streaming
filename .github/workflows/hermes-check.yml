@@ -25,6 +25,14 @@ jobs:
           path: _hermes-agent
           fetch-depth: 1
 
+      - name: Fetch reviewed official Feishu platform source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: NousResearch/hermes-official-plugins
+          ref: 5704038b05eb6ff476036b2eef03c02aed6a91c6
+          path: _hermes-official-plugins
+          fetch-depth: 1
+
       - name: Set up Python
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
@@ -38,7 +46,12 @@ jobs:
         id: verify
         continue-on-error: true
         run: |
-          python -m hermes_lark_streaming verify --root _hermes-agent > "$RUNNER_TEMP/hermes-compat-verify.log" 2>&1
+          args=(--root _hermes-agent)
+          if [ ! -f _hermes-agent/plugins/platforms/feishu/adapter.py ]; then
+            args+=(--feishu-root _hermes-official-plugins/feishu)
+          fi
+          python -m hermes_lark_streaming verify "${args[@]}" > "$RUNNER_TEMP/hermes-compat-verify.log" 2>&1
+          grep -Fq 'Compatible (21 injection points).' "$RUNNER_TEMP/hermes-compat-verify.log"
 
       - name: Summarize compatibility failure
         if: always() && steps.verify.outcome == 'failure'

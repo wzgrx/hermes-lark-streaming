@@ -27,6 +27,14 @@ jobs:
           fetch-depth: 1
 
 
+      - name: Fetch reviewed official Feishu platform source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: NousResearch/hermes-official-plugins
+          ref: 5704038b05eb6ff476036b2eef03c02aed6a91c6
+          path: _hermes-official-plugins
+          fetch-depth: 1
+
       - name: Set up Python
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
@@ -45,7 +53,11 @@ jobs:
       - name: Run tests against latest Hermes
         env:
           HERMES_MODULAR_SOURCE: ${{ github.workspace }}/_hermes-agent
-        run: python -m pytest tests -q
+        run: |
+          if [ ! -f "$HERMES_MODULAR_SOURCE/plugins/platforms/feishu/adapter.py" ]; then
+            export HERMES_FEISHU_SOURCE="$GITHUB_WORKSPACE/_hermes-official-plugins/feishu"
+          fi
+          python -m pytest tests -q
 
 
   hermes-compat-matrix:
@@ -66,6 +78,14 @@ jobs:
           fetch-depth: 1
 
 
+      - name: Fetch reviewed official Feishu platform source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: NousResearch/hermes-official-plugins
+          ref: 5704038b05eb6ff476036b2eef03c02aed6a91c6
+          path: _hermes-official-plugins
+          fetch-depth: 1
+
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'
@@ -77,4 +97,8 @@ jobs:
       - name: Verify patch round-trip and callback behavior
         env:
           HERMES_MODULAR_SOURCE: ${{ github.workspace }}/_hermes-agent
-        run: python -m pytest tests/hooks -q
+        run: |
+          if [ ! -f "$HERMES_MODULAR_SOURCE/plugins/platforms/feishu/adapter.py" ]; then
+            export HERMES_FEISHU_SOURCE="$GITHUB_WORKSPACE/_hermes-official-plugins/feishu"
+          fi
+          python -m pytest tests/hooks -q
