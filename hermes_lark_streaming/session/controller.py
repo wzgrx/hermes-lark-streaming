@@ -11,7 +11,6 @@ import asyncio
 import contextlib
 import functools
 import logging
-import re
 import threading
 import time
 import uuid
@@ -24,7 +23,6 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from ..card.model import Footer, Phase, TodoItem
-from ..card.static import render_recovered
 from ..config import ConfigSource, hermes_home
 from ..details import DetailsCollector, DetailsConfig, TurnTelemetry, observe_history
 from ..details.account_catalog import ENDPOINTS
@@ -32,22 +30,17 @@ from ..details.pool import Bench, bench_info, pool_route, pool_status
 from ..details.providers import short_name, with_canonical_provider
 from ..details.sections.usage import error_kind
 from ..metrics import metrics
-from ..transport import (
-    CardKitClient,
-    ClientConfig,
-    DeliveryLedger,
-    DeliveryLedgerError,
-    FeishuAPIError,
-    classify_delivery_failure,
-)
+from ..transport import CardKitClient, ClientConfig, DeliveryLedger
 from ..transport.media import deliver_media_files, extract_media_paths, media_paths_to_deliver
 from ..transport.open_cards import OPEN_CARDS_FILE, OpenCards
 from ..transport.routing import BotRegistry
 from . import jobs
-from .agents import SUBAGENT_EVENTS, AgentBook
+from .agents import SUBAGENT_EVENTS
+from .notices import NoticeRouter
 from .pipeline import Pipeline, Runtime, guard_for
-from .state import Entry, Session, State
-from .static import CronDeliveryOutcomeUnknown, StaticDelivery
+from .registry import SessionRegistry
+from .state import Session, State
+from .static import StaticDelivery
 from .synthetic import delegation_batch, synthetic_note
 from .text import split_reasoning_text, strip_reasoning_tags
 
@@ -58,26 +51,6 @@ _ABANDONED_SEC = 6 * 3600.0  # a turn silent this long has lost its completion
 _SWEEP_INTERVAL_SEC = 300.0  # look for cards left live by a dead gateway at most this often
 _ORPHAN_MIN_AGE_SEC = 120.0
 _POOLED = {"opencode-go": short_name("opencode-go")}  # providers whose keys rotate in a Hermes pool
-_NOTICE_MAX_CHARS = 400  # longer text (a /status reply, an answer) is never a notice
-_NOTICE_MAX_LINES = 5  # newlines; six lines or more is content, not a notice
-_NOTICE_IDS_MAX = 512
-_FOLD_ACK_SEC = 15.0  # Hermes' busy ack after a folded message repeats the "💬 你补充" line
-_FOLD_ACK_HEADS = ("↪", "⏩", "⚡")  # redirect / steer / interrupt acks, in every Hermes language
-# the /stop reply ("⚡ 已停止。你可以继续此会话。"): the stopped card says it already. Hermes' chat-scope stop
-# replies before any hook of ours runs, so it is recognised by its text (zh / en locales)
-_STOP_ACK = re.compile(r"⚡\ufe0f?\s*(?:已停止|Stopped)")
-_RECALL = re.compile(r"recalled (?:(\d+) memor(?:y|ies)|relevant memory)")  # Hermes writes this line in English
-_RETRY = re.compile(  # Hermes writes its retry countdown in English whatever the display language
-    r"(?:⏱️ (?P<why>Rate limited|Provider overloaded|The free model is busy)\.(?: Resets in (?P<reset>[^.]+)\.)?"
-    r" Waiting|⏳ Retrying in) (?P<wait>[\d.]+)s \(attempt (?P<n>\d+)/(?P<m>\d+)\)"
-)
-_RETRY_WHY = {"Rate limited": "被限流", "Provider overloaded": "服务商过载", "The free model is busy": "免费模型繁忙"}
-_RECOVERED = "♻️ Recovered reply"
-_RECOVERED_REASONS = (
-    ("gateway restarted", "网关重启时没确认送达 · 可能与上面重复"),
-    ("reconnected", "平台重连后补发 · 可能与上面重复"),
-    ("rate limit", "原消息被限流拒收 · 部分内容可能已在上面"),
-)
 _PROMPTS_MAX = 128  # the text of recent turns, for their retry buttons (memory only)
 _RETRY_GUARD_SEC = 120.0  # a second click on one card's retry within this window is ignored
 _JOBS_MAX = 64
@@ -85,8 +58,6 @@ _WATCH_EVERY_SEC = 600.0  # how often the Go 5-hour windows are read for the spi
 _SPIKE_POINTS = 10.0  # a rise this large ...
 _SPIKE_WINDOW_SEC = 1800.0  # ... within this long is a spike
 _ALERT_GAP_SEC = 3600.0  # one alert per key per hour
-_RECENT_SEC = 1800.0  # how long a finished turn's ids still identify their chat (see ``_revive``)
-_RECENT_MAX = 256
 _BACKGROUND_REFRESH_SEC = 5.0  # a finished card re-renders at most this often while its subagents run
 _STARTED = frozenset({"running", "started", "tool.started"})
 
@@ -98,17 +69,15 @@ class Controller:
         self._bots = BotRegistry.from_config(self.source.settings().bots)
         self._clients: dict[str, CardKitClient] = {}
         self._client_lock = threading.Lock()
-        self._sessions: dict[str, Session] = {}
-        self._by_key: dict[str, Session] = {}
-        self._synthetic: dict[str, str] = {}  # session key -> id of the running Hermes-generated turn
-        self._background: dict[str, Session] = {}  # finished cards whose background subagents still report
-        self._batches: dict[str, AgentBook] = {}  # recent background batches, for their summary turn's card
-        self._last_batch: dict[str, tuple[str, AgentBook, float]] = {}  # chat -> newest background batch
-        self._interrupts: dict[str, str] = {}
-        # ids of turns that already finished -> (chat, session key, when): Hermes may start another turn
-        # under one of them (a queued follow-up, a notice anchored to the last message)
-        self._recent: dict[str, tuple[str, str | None, float]] = {}
-        self._revive_lock = threading.Lock()
+        self._registry = SessionRegistry()
+        self._sessions = self._registry.sessions
+        self._by_key = self._registry.by_key
+        self._fallback = self._registry.fallback
+        self._interrupts = self._registry.interrupts
+        self._parked = self._registry.parked
+        self._background = self._parked
+        self._synthetic = self._registry.synthetic
+        self._revive_lock = self._registry.lock
         self._jobs: dict[str, jobs.Job] = {}  # background jobs the agent detached, by id
         self._watch: Any = None  # the quota spike watch task, started with the first turn
         self._usage_seen: dict[str, list[tuple[float, float]]] = {}  # key label -> (when, 5h used %)
@@ -116,9 +85,6 @@ class Controller:
         self._prompts: dict[str, tuple[str, str]] = {}  # user message id -> (chat, text) of its turn
         self._retried: dict[str, float] = {}  # turn -> when its retry button last resent it
         self._retry_anchor: dict[str, str] = {}  # a retry click's event id -> the message it resends
-        # ids handed back to Hermes for notices folded into a card -> (session, timeline entry or None)
-        self._notice_ids: dict[str, tuple[Session, Entry | None]] = {}
-        self._fallback: dict[str, set[str]] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
         self.details_config = DetailsConfig.from_mapping(self.source.settings().details)
         self.collector = DetailsCollector(self.details_config)
@@ -128,6 +94,7 @@ class Controller:
                                          open_cards=self.open_cards))
         self._swept_at: float | None = None
         self.static = StaticDelivery(self.ledger, self._client_for)
+        self._notices = NoticeRouter(self)
 
     # ------------------------------------------------------------------ plumbing
 
@@ -212,29 +179,14 @@ class Controller:
         with self._revive_lock:
             if (session := self._active(message_id)) is not None:
                 return session
-            seen = self._recent.get(message_id)
-            if seen is None or time.monotonic() - seen[2] > _RECENT_SEC:
-                return None
-            existing = self._sessions.get(message_id)
-            if existing is not None and not existing.state.terminal:
-                return None  # alive but skipping hooks (guard): not ours to replace
             loop = self._get_loop()
-            if loop is None:
+            if loop is None or (seen := self._registry.take_recent(message_id)) is None:
                 return None
-            del self._recent[message_id]
-            self._sessions.pop(message_id, None)
             session = self._new_session(message_id, seen[0], loop, anchor_id=None, session_key=seen[1])
             session.create_task = self._fire(self.pipeline.create(session), loop)
             metrics.increment("session.revived")
             _logger.info("session revived: msg=%s chat=%s", message_id[:12], seen[0][:12])
             return session
-
-    def _register(self, session: Session) -> None:
-        self._sessions[session.message_id] = session
-        if session.anchor_id:
-            self._sessions[session.anchor_id] = session
-        if session.session_key:
-            self._by_key[session.session_key] = session
 
     def _new_session(self, message_id: str, chat_id: str, loop: asyncio.AbstractEventLoop, *,
                      anchor_id: str | None, session_key: str | None) -> Session:
@@ -242,7 +194,7 @@ class Controller:
         session.telemetry = TurnTelemetry()
         session.flusher = self.pipeline.new_flusher(session)
         session.guard = guard_for(session, lambda: self._on_terminated(session))
-        self._register(session)
+        self._registry.register(session)
         self.collector.request(chat_id=chat_id)
         return session
 
@@ -253,22 +205,7 @@ class Controller:
             session.flusher.mark_completed()
 
     def _drop(self, session: Session) -> None:
-        now = time.monotonic()
-        for key in {session.message_id, session.anchor_id, *session.aliases}:
-            if key and not key.startswith("synthetic-"):
-                self._recent[key] = (session.chat_id, session.session_key, now)
-        while len(self._recent) > _RECENT_MAX:
-            del self._recent[next(iter(self._recent))]
-        if session.session_key and self._synthetic.get(session.session_key) == session.message_id:
-            del self._synthetic[session.session_key]
-        for key in {session.message_id, session.anchor_id, *session.aliases}:
-            if key and self._sessions.get(key) is session:
-                del self._sessions[key]
-        if session.session_key and self._by_key.get(session.session_key) is session:
-            del self._by_key[session.session_key]
-        for old, new in list(self._interrupts.items()):
-            if new == session.message_id:
-                del self._interrupts[old]
+        self._registry.drop(session)
         if session.flusher is not None:
             session.flusher.mark_completed()
         self.pipeline.stop_timer(session)
@@ -280,21 +217,18 @@ class Controller:
         (agent tasks run for hours); only one silent for ``_ABANDONED_SEC`` has lost its completion, and
         its card is closed as stopped instead of being left spinning."""
         ttl = self.source.settings().card_ttl_sec
-        now = time.monotonic()
-        for parked in {id(s): s for s in self._background.values()}.values():
-            if now - max(parked.touched, parked.parked_at) > _ABANDONED_SEC:
-                self._unpark(parked)  # its subagents went silent; the card keeps its last state
-        for session in {id(s): s for s in self._sessions.values()}.values():
-            idle = now - session.touched
-            if session.state.terminal and idle > ttl:
-                self._drop(session)
-            elif idle > max(ttl, _ABANDONED_SEC):
-                _logger.warning("closing abandoned session: msg=%s idle=%.0fs", session.message_id[:12], idle)
-                self._fire(self._abandon(session), session.loop)
+        finished, abandoned = self._registry.prune(ttl, _ABANDONED_SEC)
+        for session in finished:
+            self._drop(session)
+        for session in abandoned:
+            idle = time.monotonic() - session.touched
+            _logger.warning("closing abandoned session: msg=%s idle=%.0fs", session.message_id[:12], idle)
+            self._fire(self._abandon(session), session.loop)
 
     async def _sweep_open_cards(self) -> None:
         """Close cards a previous gateway (or a turn that lost its completion) left with the running look."""
-        live = {s.channel.card_id for s in self._sessions.values() if s.channel is not None}
+        with self._registry.lock:
+            live = {s.channel.card_id for s in self._sessions.values() if s.channel is not None}
         for card in self.open_cards.orphans(live, min_age=_ORPHAN_MIN_AGE_SEC):
             try:
                 client = await self._client_for(card.chat_id)
@@ -341,13 +275,12 @@ class Controller:
             self._prompts[message_id] = (chat_id, text)
             while len(self._prompts) > _PROMPTS_MAX:
                 del self._prompts[next(iter(self._prompts))]
-        existing = self._sessions.get(message_id)
-        if existing is not None:
-            if not existing.state.terminal:
-                return
-            # Hermes reuses the id of a turn that just finished (a queued follow-up, a notice anchored to the
-            # last message): this is a new turn and gets its own card, not the finished one's leftovers.
-            self._sessions.pop(message_id, None)
+        with self._registry.lock:
+            existing = self._sessions.get(message_id)
+            if existing is not None:
+                if not existing.state.terminal:
+                    return
+                del self._sessions[message_id]  # a queued follow-up may reuse a finished id
         notice = synthetic_note(text) if synthetic is None else None
         self._prune()
         loop = self._get_loop()
@@ -373,8 +306,9 @@ class Controller:
         if synthetic is not None and session_key:
             session.synthetic = True
             session.add_note(synthetic[1], label=synthetic[0])
-            self._synthetic[session_key] = message_id
-            found = self._summary_batch(chat_id, delegation_batch(text))
+            with self._registry.lock:
+                self._synthetic[session_key] = message_id
+            found = self._registry.summary_batch(chat_id, delegation_batch(text))
             if found is not None:
                 session.add_agents_snapshot(found[1], found[0])  # what the subagents did, above the summary
         session.create_task = self._fire(self.pipeline.create(session), loop)
@@ -415,26 +349,6 @@ class Controller:
             self._wake(session)
         return True  # ours: Hermes' own subagent progress bubbles would duplicate the panel
 
-    def _park(self, session: Session) -> None:
-        """The turn ended but its background subagents still run: keep the card to update their panel."""
-        for batch in session.agents.batches():
-            self._batches[batch] = session.agents
-            self._last_batch[session.chat_id] = (batch, session.agents, time.monotonic())
-        while len(self._batches) > 16:
-            del self._batches[next(iter(self._batches))]
-        if session.channel is None or session.final_phase is None:
-            return
-        session.parked_at = time.monotonic()
-        for key in {session.message_id, session.anchor_id, *session.aliases}:
-            if key:
-                self._background[key] = session
-        _logger.info("tracking background subagents: msg=%s", session.message_id[:12])
-
-    def _unpark(self, session: Session) -> None:
-        for key, value in list(self._background.items()):
-            if value is session:
-                del self._background[key]
-
     def _schedule_refresh(self, session: Session, urgent: bool) -> None:
         """Loop thread: coalesce refreshes; a finished subagent refreshes almost at once."""
         delay = 0.5 if urgent else _BACKGROUND_REFRESH_SEC
@@ -454,19 +368,8 @@ class Controller:
         except Exception:
             _logger.warning("background subagent refresh failed: msg=%s", session.message_id[:12], exc_info=True)
         if not session.agents.running:
-            self._unpark(session)
+            self._registry.unpark(session)
             _logger.info("background subagents done: msg=%s", session.message_id[:12])
-
-    def _summary_batch(self, chat_id: str, batch: str | None) -> tuple[str, AgentBook] | None:
-        """The background batch a summary turn reports on. Hermes names the async batch and the live-progress
-        batch with separate ids, so when the id does not match, the chat's newest batch (once) stands in: the
-        summary turn arrives right after its batch finishes."""
-        if batch and (book := self._batches.get(batch)) is not None:
-            return batch, book
-        last = self._last_batch.pop(chat_id, None)
-        if last is not None and time.monotonic() - last[2] < 1800:
-            return last[0], last[1]
-        return None
 
     def synthetic_id_for(self, session_key: str | None) -> str | None:
         """Hooks of a Hermes-generated turn carry no message id; its session key names the card instead."""
@@ -484,38 +387,15 @@ class Controller:
         """
         if not self.enabled:
             return False
-        session = self._sessions.get(message_id) if message_id else None
-        if session is None and session_key:
-            session = self._by_key.get(session_key)
-        if session is None or session.state.terminal:
+        session = self._registry.bind_aliases(message_id, session_key, new_message_id, anchor_id)
+        if session is None:
             return False
-        for alias in (new_message_id, anchor_id):
-            if alias and self._sessions.get(alias) is not session:
-                self._sessions[alias] = session
-                session.aliases.append(alias)
-        session.folded_at = time.monotonic()
         if text.strip():
             with session.lock:
                 session.add_note(text.strip())
             self._wake(session)
         _logger.info("turn folded: msg=%s new=%s", session.message_id[:12], (new_message_id or "")[:12])
         return True
-
-    # ------------------------------------------------------------------ Hermes notices
-
-    def _running_in(self, chat_id: str) -> Session | None:
-        """The one card running in a chat, if it may take a notice: not waiting on an approval or a clarify
-        answer (those prompts must stay separate messages), not handed back to native delivery."""
-        running = [s for s in {id(s): s for s in self._sessions.values()}.values()
-                   if s.chat_id == chat_id and not s.state.terminal]
-        if len(running) != 1:
-            return None  # several people's turns in one group: the text could belong to any of them
-        session = running[0]
-        if session.state is State.PAUSED or session.message_id in self._fallback:
-            return None
-        if session.guard is not None and session.guard.should_skip("hook"):
-            return None
-        return session
 
     # ------------------------------------------------------------------ background jobs and quota watch
 
@@ -648,114 +528,16 @@ class Controller:
         return found[1]
 
     async def on_outbound(self, *, chat_id: str, content: str, reply_to: str | None = None) -> str | None:
-        """Every plain message Hermes sends to a Feishu chat: a recovered reply becomes a card, a short notice
-        a line in the running card; ``None`` lets the adapter send it itself."""
-        if self.enabled and isinstance(content, str) and content.startswith(_RECOVERED):
-            return await self._recovered_card(chat_id, content)
-        return self.on_outbound_text(chat_id=chat_id, content=content, reply_to=reply_to)
-
-    async def _recovered_card(self, chat_id: str, content: str) -> str | None:
-        head, _, body = content.partition("\n\n")
-        reason = next((zh for key, zh in _RECOVERED_REASONS if key in head), "补发 · 可能与上面重复")
-        try:
-            client = await self._client_for(chat_id)
-            message_id = await client.send_card(chat_id, render_recovered(body or content, reason))
-        except Exception:
-            _logger.warning("recovered reply card failed, Hermes sends text: chat=%s", chat_id[:12], exc_info=True)
-            return None
-        metrics.increment("notice.recovered_card")
-        return str(message_id) if message_id else None
+        return await self._notices.on_outbound(chat_id=chat_id, content=content, reply_to=reply_to)
 
     def on_outbound_text(self, *, chat_id: str, content: str, reply_to: str | None = None) -> str | None:
-        """Hermes is about to post a plain message into a chat whose card is running (a busy ack, the
-        memory-recall line, a process receipt, a credits notice). Keep it in the card as a grey line and
-        hand back an id for later edits; ``None`` lets the message go out as usual."""
-        if not self.enabled or not chat_id or not isinstance(content, str):
-            return None
-        text = content.strip()
-        if not text or len(text) > _NOTICE_MAX_CHARS or text.count("\n") >= _NOTICE_MAX_LINES:
-            return None
-        session = self._running_in(chat_id)
-        if session is None:
-            return None
-        note_id = f"lark-notice-{uuid.uuid4().hex[:16]}"
-        if self._redundant_ack(session, text, reply_to):
-            metrics.increment("notice.ack_dropped")
-            self._remember_notice(note_id, session, None)
-            return note_id  # the "💬 你补充" line already says it
-        retry = _RETRY.search(text)
-        if retry is not None:
-            return self._retry_line(session, retry, note_id)
-        recall = _RECALL.search(text)
-        if recall is not None:
-            session.memories = (session.memories or 0) + int(recall.group(1) or 0)  # a footer chip, not a line
-            self._remember_notice(note_id, session, None)
-            self._wake(session)
-            return note_id
-        with session.lock:
-            entry = session.add_notice(text)
-        self._remember_notice(note_id, session, entry)
-        session.touched = time.monotonic()
-        self._wake(session)
-        metrics.increment("notice.folded")
-        return note_id
-
-    def _retry_line(self, session: Session, retry: re.Match[str], note_id: str) -> str:
-        """One line for a whole retry countdown, in Chinese, rewritten while nothing else came after it."""
-        parts = [f"⏱️ {_RETRY_WHY.get(retry['why'] or '', '重试中')}", f"第 {retry['n']}/{retry['m']} 次重试",
-                 f"等 {retry['wait']}s"]
-        if retry["reset"]:
-            parts.append(f"{retry['reset'].strip().lstrip('~')} 后重置")
-        line = " · ".join(parts)
-        with session.lock:
-            entry = session.retry_entry
-            if entry is not None and session.timeline and session.timeline[-1] is entry:
-                entry.text = line
-            else:
-                entry = session.add_notice(line)
-                session.retry_entry = entry
-        self._remember_notice(note_id, session, entry)
-        self._wake(session)
-        return note_id
-
-    def _remember_notice(self, note_id: str, session: Session, entry: Entry | None) -> None:
-        self._notice_ids[note_id] = (session, entry)
-        while len(self._notice_ids) > _NOTICE_IDS_MAX:
-            del self._notice_ids[next(iter(self._notice_ids))]
-
-    @staticmethod
-    def _redundant_ack(session: Session, text: str, reply_to: str | None) -> bool:
-        if not text.startswith(_FOLD_ACK_HEADS):
-            return False
-        if session.stopping or _STOP_ACK.match(text):
-            session.stopping = True
-            return True
-        folded = {*session.aliases} - {session.message_id}
-        return bool(reply_to and reply_to in folded) or time.monotonic() - session.folded_at < _FOLD_ACK_SEC
+        return self._notices.on_outbound_text(chat_id=chat_id, content=content, reply_to=reply_to)
 
     def on_outbound_edit(self, *, message_id: str, content: str) -> bool:
-        """Hermes edits a notice it believes it sent: rewrite the line (a finished card keeps its text)."""
-        found = self._notice_ids.get(message_id) if isinstance(message_id, str) else None
-        if found is None:
-            return False
-        session, entry = found
-        if entry is not None and not session.state.terminal and isinstance(content, str) and content.strip():
-            with session.lock:
-                entry.text = content.strip()[:_NOTICE_MAX_CHARS]
-            self._wake(session)
-        return True
+        return self._notices.on_outbound_edit(message_id=message_id, content=content)
 
     def on_outbound_delete(self, *, message_id: str) -> bool:
-        """Hermes cleans up a notice (progress bubbles at the end of a turn): drop the line while it runs."""
-        found = self._notice_ids.pop(message_id, None) if isinstance(message_id, str) else None
-        if found is None:
-            return False
-        session, entry = found
-        if entry is not None and not session.state.terminal:
-            with session.lock:
-                entry.text = ""
-            self._wake(session)
-        return True
+        return self._notices.on_outbound_delete(message_id=message_id)
 
     # ------------------------------------------------------------------ content events
 
@@ -875,7 +657,8 @@ class Controller:
     async def on_session_aborted(self, *, session_key: str) -> bool:
         if not self.enabled or not session_key:
             return False
-        session = self._by_key.pop(session_key, None)
+        with self._registry.lock:
+            session = self._by_key.pop(session_key, None)
         if session is None or session.state.terminal:
             return False
         session.stopping = True  # Hermes' "⚡ stopped" ack would only repeat the card's own 已停止
@@ -898,10 +681,7 @@ class Controller:
                 reply = anchor_id if anchor_id and anchor_id != new_message_id else None
                 session = self._new_session(new_message_id, chat_id, loop, anchor_id=reply, session_key=session_key)
                 session.create_task = self._fire(self.pipeline.create(session), loop)
-        self._interrupts[old_message_id] = new_message_id
-        for key, value in list(self._interrupts.items()):
-            if value == old_message_id:
-                self._interrupts[key] = new_message_id
+        self._registry.redirect(old_message_id, new_message_id)
 
     def on_approval_enter(self, *, message_id: str) -> None:
         if not self.enabled or (session := self._active(message_id)) is None:
@@ -952,31 +732,16 @@ class Controller:
             _logger.debug("card creation task failed", exc_info=True)
             return False
 
-    def _need_text_fallback(self, session: Session) -> None:
+    def _need_text_fallback(self, session: Session, *extra_ids: str) -> None:
         metrics.increment("card.text_fallback")
-        keys = {session.message_id, *([session.anchor_id] if session.anchor_id else [])}
-        for key in keys:
-            self._fallback[key] = keys
+        self._registry.mark_text_fallback(session, *extra_ids)
 
     def consume_text_fallback(self, message_id: str) -> bool:
         """Whether the gateway should undo ``already_sent`` and deliver plain text itself."""
-        keys = self._fallback.pop(message_id, None)
-        if keys is None:
-            return False
-        for key in keys:
-            self._fallback.pop(key, None)
-        return True
+        return self._registry.consume_text_fallback(message_id)
 
-    def _completion_session(self, message_id: str) -> Session | None:
-        session = self._sessions.get(message_id)
-        if session is not None and (not session.state.terminal or session.state is State.FAILED):
-            return session
-        redirected = self._interrupts.pop(message_id, None)
-        if redirected is not None:
-            target = self._sessions.get(redirected)
-            if target is not None and not target.state.terminal:
-                return target
-        return None
+    def consume_synthetic_fallback(self, session_key: str) -> bool:
+        return self._registry.consume_synthetic_fallback(session_key)
 
     def _footer_for(self, session: Session, model: str, context: dict[str, Any] | None) -> Footer:
         """Telemetry wins; Hermes' result payload only fills what telemetry never saw."""
@@ -1063,24 +828,23 @@ class Controller:
         """Finish the card and report whether it was delivered (the gateway then skips its own send)."""
         if not self.enabled or not isinstance(message_id, str) or not message_id:
             return False
-        if (session := self._completion_session(message_id)) is None:
+        session, superseded = self._registry.take_completion_session(message_id)
+        if superseded is not None:
+            self._notices.flush_reviews(superseded, False, only_unclosed=True)
+        if session is None:
             _logger.info("completion for unknown session: msg=%s", message_id[:12])
             return False
         _logger.info("completion: msg=%s has_card=%s state=%s error=%s", session.message_id[:12], session.has_card,
                      session.state.value, is_error)
-        if not await self._wait_creation(session):
-            if not session.has_card:
-                self._need_text_fallback(session)
+        creation_ready = await self._wait_creation(session)
+        if not creation_ready or not session.has_card or session.ledger_unavailable:
+            if session.ledger_unavailable:
+                await self.pipeline.notify_ledger_unavailable(session)
+            elif not session.has_card:
+                self._need_text_fallback(session, message_id)
+            self._notices.flush_reviews(session, False)
             self._drop(session)
-            return False
-        if session.ledger_unavailable:
-            await self.pipeline.notify_ledger_unavailable(session)
-            self._drop(session)
-            return True  # own this outcome so Hermes does not replay an uncertain answer
-        if not session.has_card:
-            self._need_text_fallback(session)
-            self._drop(session)
-            return False
+            return session.ledger_unavailable  # suppress replay when the ledger cannot confirm delivery
         # A FAILED session (writes kept failing mid-turn) still owns a visible card: one terminal update
         # usually lands and carries the whole answer; only if it does not does Hermes send text.
 
@@ -1106,7 +870,7 @@ class Controller:
     async def _finish(self, session: Session, phase: Phase) -> bool:
         delivered = False
         try:
-            self._close_reviews(session, embed=True)
+            self._notices.close_reviews(session, embed=True)
             provider = _provider(session)
             await self.collector.finish(session.chat_id, provider)
             session.sections = self.collector.sections(
@@ -1115,10 +879,10 @@ class Controller:
             delivered = await self.pipeline.finalize(session, phase)
             return delivered
         finally:
-            self._flush_reviews(session, delivered)
+            self._notices.flush_reviews(session, delivered)
             self._drop(session)
             if delivered and session.agents.running:
-                self._park(session)
+                self._registry.park(session)
 
     def _finish_later(self, session: Session, phase: Phase) -> None:
         if session.flusher is not None:
@@ -1127,7 +891,8 @@ class Controller:
 
     async def _finish_after_creation(self, session: Session, phase: Phase) -> bool:
         session.state = State.ABORTED if phase is Phase.STOPPED else session.state
-        if not await self._wait_creation(session):
+        if not await self._wait_creation(session) or not session.has_card:
+            self._notices.flush_reviews(session, False)
             self._drop(session)
             return False
         session.final_footer = self._footer_for(session, "", None)
@@ -1149,35 +914,7 @@ class Controller:
     # ------------------------------------------------------------------ background review
 
     def defer_background_review(self, *, message_id: str, text: str, sender: Callable[[str], Any]) -> bool:
-        if not self.enabled or not text or not callable(sender) or (session := self._active(message_id)) is None:
-            return False
-        with session.reviews_lock:
-            if session.reviews_closed:
-                return False
-            session.reviews.append((text, sender))
-        return True
-
-    @staticmethod
-    def _close_reviews(session: Session, *, embed: bool) -> None:
-        with session.reviews_lock:
-            session.reviews_closed = True
-            pending = list(session.reviews)
-        if embed:
-            session.notices.extend(text.strip() for text, _ in pending if text.strip())
-
-    @staticmethod
-    def _flush_reviews(session: Session, delivered: bool) -> None:
-        """Embedded in a delivered card: drop the senders. Otherwise let Hermes send them natively."""
-        with session.reviews_lock:
-            session.reviews_closed = True
-            pending, session.reviews = list(session.reviews), []
-        if delivered:
-            return
-        for text, sender in pending:
-            try:
-                sender(text)
-            except Exception:
-                _logger.debug("background review sender failed", exc_info=True)
+        return self._notices.defer_background_review(message_id=message_id, text=text, sender=sender)
 
     # ------------------------------------------------------------------ telemetry
 
@@ -1215,48 +952,17 @@ class Controller:
         self, *, chat_id: str, content: str, loop: asyncio.AbstractEventLoop | None, task_name: str = "",
         run_time: str = "", job_id: str = "", media_files: object = None, execution_id: str = "",
     ) -> dict[str, object] | bool:
-        if not self.enabled or not content or not chat_id:
-            return False
-        coro = self.static.cron(chat_id, content, task_name=task_name, run_time=run_time, job_id=job_id,
-                                media_files=media_files, text_size=self.source.settings().text_size,
-                                execution_id=execution_id)
-        try:
-            if loop is not None and loop.is_running() and not loop.is_closed():
-                try:
-                    future = asyncio.run_coroutine_threadsafe(coro, loop)
-                except Exception:
-                    coro.close()
-                    raise
-                message_id = future.result(timeout=30)
-            else:
-                message_id = asyncio.run(coro)
-            if not message_id:
-                raise RuntimeError("cron card send returned no message_id")
-            return {"success": True, "message_id": str(message_id), "raw_response": {"delivery": "feishu_card"}}
-        except (CronDeliveryOutcomeUnknown, DeliveryLedgerError, TimeoutError):
-            _logger.warning("cron card outcome unknown; suppressing native replay", exc_info=True)
-            return {"success": False, "delivery_outcome": "unknown"}
-        except FeishuAPIError as exc:
-            _logger.warning("cron card delivery failed: code=%s", exc.code, exc_info=True)
-            if classify_delivery_failure(exc).value == "unknown":
-                return {"success": False, "delivery_outcome": "unknown"}
-            return False
-        except Exception:
-            _logger.warning("cron card delivery failed", exc_info=True)
-            return False
+        return self._notices.on_cron_deliver(
+            chat_id=chat_id, content=content, loop=loop, task_name=task_name, run_time=run_time,
+            job_id=job_id, media_files=media_files, execution_id=execution_id,
+        )
 
     async def on_background_deliver(
         self, *, chat_id: str, preview: str, content: str, reply_to_message_id: str | None = None,
     ) -> bool:
-        if not self.enabled or not content or not chat_id:
-            return False
-        try:
-            await self.static.background(chat_id, preview, content, reply_to=reply_to_message_id,
-                                         text_size=self.source.settings().text_size)
-            return True
-        except Exception:
-            _logger.warning("background card delivery failed", exc_info=True)
-            return False
+        return await self._notices.on_background_deliver(
+            chat_id=chat_id, preview=preview, content=content, reply_to_message_id=reply_to_message_id,
+        )
 
 
 def _int(value: Any) -> int | None:

@@ -10,7 +10,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from .table import LAYOUT_PROBE
+from .table import FEISHU_ADAPTER, LAYOUT_PROBE
 
 _logger = logging.getLogger("hermes_lark_streaming")
 _VENV_PYTHONS = (
@@ -70,6 +70,17 @@ def find_root(explicit: Path | None = None) -> Path:
         )
     tried = ", ".join(str(r) for r in candidates if r is not None)
     raise LayoutError(f"Hermes gateway not found (tried: {tried}); set HERMES_HOME to the dir containing hermes-agent/")
+
+
+def find_feishu_root(
+    hermes_root: Path, feishu_root: Path | None = None, *, allow_installed: bool = False
+) -> Path | None:
+    if feishu_root is not None:
+        return Path(feishu_root)
+    if (hermes_root / FEISHU_ADAPTER).is_file() or not allow_installed:
+        return None
+    installed = hermes_home() / "plugins/feishu"
+    return installed if (installed / "adapter.py").is_file() else None
 
 
 def _python_from_cli() -> Path | None:

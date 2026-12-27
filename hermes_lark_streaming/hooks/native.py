@@ -116,18 +116,6 @@ class HermesObserverBridge:
             metrics.increment(f"hermes.approval.{choice}")
 
 
-def _valid_hooks() -> frozenset[str] | None:
-    try:
-        return frozenset(importlib.import_module("hermes_cli.plugins").VALID_HOOKS)
-    except (ImportError, AttributeError):
-        return None
-
-
-def _supported(names: tuple[str, ...]) -> tuple[str, ...]:
-    valid = _valid_hooks()
-    return names if valid is None else tuple(n for n in names if n in valid)
-
-
 def session_key() -> str | None:
     """The one Gateway session key bound to this context, or None when absent or ambiguous.
 
@@ -174,8 +162,6 @@ def register_execution(context: object) -> bool:
     if not callable(register_middleware):
         return False
     try:
-        if "llm_execution" not in importlib.import_module("hermes_cli.middleware").VALID_MIDDLEWARE:
-            return False
         register_middleware("llm_execution", execution_observer)
     except Exception:
         _logger.debug("execution observer not registered")
@@ -188,7 +174,7 @@ def _register_hooks(context: object, hooks: dict[str, Callable[..., Any]]) -> tu
     if not callable(register_hook):
         return ()
     registered: list[str] = []
-    for name in _supported(tuple(hooks)):
+    for name in hooks:
         try:
             register_hook(name, hooks[name])
         except Exception:
@@ -246,10 +232,17 @@ def capability(context: object | None = None) -> dict[str, Any]:
 
 
 def runtime_capability() -> dict[str, Any]:
-    """Inspect the installed Hermes hook registry without importing plugin manager state."""
-    valid = _valid_hooks()
-    if valid is None:
+    """Read the native names of the public SDK's observer targets."""
+    try:
+        hooks = importlib.import_module("hermes_sdk.hooks")
+    except ImportError:
         return {"available": False, "observer_hooks": [], "missing": list(OBSERVER_HOOKS)}
+    valid = {
+        getattr(target, "name", None)
+        for group in ("stream", "turn", "tool", "approval")
+        for key, target in vars(getattr(hooks, group, object)).items()
+        if not key.startswith("_")
+    }
     available = [n for n in OBSERVER_HOOKS if n in valid]
     return {
         "available": bool(available),

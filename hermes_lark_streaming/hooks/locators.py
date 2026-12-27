@@ -49,6 +49,33 @@ class Before:
 
 
 @dataclass(frozen=True)
+class BeforeInFunc:
+    """Match exact statement lines inside one function, excluding nested scopes."""
+
+    func: str
+    line: str
+
+    def describe(self) -> str:
+        return f"statement {self.line!r} in {self.func}"
+
+    def find(self, source: str) -> list[Site]:
+        functions = [n for n in ast.walk(ast.parse(source)) if isinstance(n, FuncDef) and n.name == self.func]
+        if len(functions) != 1:
+            return []
+        lines = source.splitlines()
+        sites: list[Site] = []
+        pending: list[ast.AST] = list(functions[0].body)
+        while pending:
+            node = pending.pop()
+            if isinstance(node, FuncDef | ast.ClassDef):
+                continue
+            if isinstance(node, ast.stmt) and lines[node.lineno - 1].strip() == self.line:
+                sites.append(Site(node.lineno - 1, indent_of(lines, node.lineno - 1)))
+            pending.extend(ast.iter_child_nodes(node))
+        return sites
+
+
+@dataclass(frozen=True)
 class FuncBody:
     """First statement after the docstring of every function named ``name``."""
 

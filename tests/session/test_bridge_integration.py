@@ -6,6 +6,7 @@ import pytest
 
 from hermes_lark_streaming import session as session_pkg
 from hermes_lark_streaming.hooks import bridge
+from hermes_lark_streaming.transport import FeishuAPIError
 
 from .conftest import settle, state_tag
 
@@ -54,6 +55,48 @@ async def test_stop_and_fallback_paths(wired, client):
     await wired._wait_creation(wired._sessions["om_2"])
     assert await bridge.on_session_aborted(session_key="sk2") is True
     assert bridge.on_message_needs_text_fallback(message_id="om_2") is False
+
+
+async def test_folded_creation_failure_consumes_all_ids_once(wired, client):
+    client.fail["create_card"] = FeishuAPIError("rejected", 99991)
+    bridge.on_message_started(message_id="om_1", chat_id="oc_1", anchor_id="om_a", session_key="sk")
+    assert bridge.on_turn_folded(message_id="om_1", new_message_id="om_2", anchor_id="om_b")
+    assert not await bridge.on_message_completed_wait(message_id="om_2", answer="回复")
+    assert not wired._sessions
+    assert set(wired._fallback) == {"om_1", "om_2", "om_a", "om_b"}
+    assert bridge.on_message_needs_text_fallback(message_id="om_2", session_key="sk")
+    assert not wired._fallback
+    assert not bridge.on_message_needs_text_fallback(message_id="om_a")
+
+
+@pytest.mark.parametrize("already_failed", [False, True])
+async def test_interrupted_creation_failure_includes_the_completion_id(wired, client, already_failed):
+    client.fail["create_card"] = FeishuAPIError("rejected", 99991)
+    bridge.on_message_interrupted(message_id="om_old", new_message_id="om_new", chat_id="oc_1", anchor_id="om_a")
+    if already_failed:
+        await _ready(wired, "om_new")
+    assert not await bridge.on_message_completed_wait(message_id="om_old", answer="回复")
+    assert not wired._sessions and not wired._interrupts
+    assert set(wired._fallback) == {"om_old", "om_new", "om_a"}
+    assert bridge.on_message_needs_text_fallback(message_id="om_old")
+    assert not wired._fallback
+
+
+@pytest.mark.parametrize("external_id", [None, ""])
+async def test_synthetic_fallback_survives_drop_without_reviving_the_turn(wired, client, external_id):
+    client.fail["create_card"] = FeishuAPIError("rejected", 99991)
+    bridge.on_message_started(
+        message_id=external_id, chat_id="oc_1", session_key="sk",
+        text="[ASYNC DELEGATION BATCH COMPLETE — deleg_739765a9] done",
+    )
+    mid = wired.synthetic_id_for("sk")
+    assert mid and not await bridge.on_message_completed_wait(message_id=external_id, session_key="sk")
+    assert wired.synthetic_id_for("sk") is None and not wired._sessions
+    assert not bridge.on_answer_delta(message_id=external_id, session_key="sk", text="late")
+    assert not bridge.on_message_needs_text_fallback(message_id=external_id, session_key="other")
+    assert bridge.on_message_needs_text_fallback(message_id=external_id, session_key="sk")
+    assert not bridge.on_message_needs_text_fallback(message_id=external_id, session_key="sk")
+    assert not wired.consume_text_fallback(mid) and not wired._fallback
 
 
 async def test_telemetry_reaches_the_final_meta_chips(wired, client):

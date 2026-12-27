@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -88,17 +90,38 @@ def test_status_notes_managed_runtime(
 
 
 def test_load_hermes_environment_uses_active_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    calls: list[Path] = []
-    loader = ModuleType("hermes_cli.env_loader")
-    loader.load_hermes_dotenv = lambda *, hermes_home=None, project_env=None: calls.append(Path(str(hermes_home)))  # type: ignore[attr-defined]
-    package = ModuleType("hermes_cli")
-    package.env_loader = loader  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "hermes_cli", package)
-    monkeypatch.setitem(sys.modules, "hermes_cli.env_loader", loader)
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    monkeypatch.delitem(sys.modules, "hermes_constants", raising=False)
+    monkeypatch.setattr(locate, "hermes_home", lambda: tmp_path)
+    (tmp_path / ".env").touch()
+    loader = Mock()
+    monkeypatch.setitem(sys.modules, "dotenv", SimpleNamespace(load_dotenv=loader))
     cli.load_hermes_environment()
-    assert calls == [tmp_path]
+    loader.assert_called_once_with(tmp_path / ".env", override=False)
+
+
+def test_environment_fallback_preserves_existing_values(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(locate, "hermes_home", lambda: tmp_path)
+    monkeypatch.setitem(sys.modules, "dotenv", None)
+    monkeypatch.setenv("LARK_TEST_EXISTING", "original")
+    monkeypatch.delenv("LARK_TEST_A", raising=False)
+    monkeypatch.delenv("LARK_TEST_B", raising=False)
+    (tmp_path / ".env").write_text(
+        "# comment\n\ninvalid\nexport LARK_TEST_A='a=b'\nLARK_TEST_B = \"two words\"\nLARK_TEST_EXISTING=new\n"
+    )
+    cli.load_hermes_environment()
+    assert os.environ.pop("LARK_TEST_A") == "a=b"
+    assert os.environ.pop("LARK_TEST_B") == "two words"
+    assert os.environ["LARK_TEST_EXISTING"] == "original"
+
+
+def test_status_distinguishes_skipped_missing_and_duplicate(hermes_source: Path, capsys) -> None:
+    (hermes_source / "agent/prompt_builder.py").unlink()
+    (hermes_source / "agent/agent_runtime_helpers.py").write_text("pass\n")
+    marker = "# HERMES_LARK_CRON_DELIVER_BEGIN\n# HERMES_LARK_CRON_DELIVER_END\n"
+    (hermes_source / "cron/scheduler_delivery.py").write_text(marker * 2)
+    code, out = run(capsys, "status", "--root", str(hermes_source))
+    assert code == 0 and "normalize: MISSING" in out
+    assert "skills_index: SKIPPED" in out and "nested_reset: SKIPPED" in out
+    assert "cron_deliver: DUPLICATED x2" in out
 
 
 def test_table_files_are_what_the_cli_touches() -> None:

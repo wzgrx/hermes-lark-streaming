@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import ast
-import os
-import shutil
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -15,7 +13,7 @@ import pytest
 from hermes_lark_streaming.hooks.engine import BACKUP_SUFFIX, Engine, PatchError, strip_blocks
 from hermes_lark_streaming.hooks.table import INJECTIONS
 
-from .conftest import FILES, HERMES_SOURCE
+from .conftest import FILES
 
 
 def read_all(root: Path) -> dict[str, str]:
@@ -26,7 +24,7 @@ def test_verify_install_verify_uninstall_roundtrip_is_byte_identical(hermes_sour
     eng = Engine(hermes_source)
     original = read_all(hermes_source)
     plan = eng.verify()
-    assert plan.ok and not plan.skipped and len(plan.included) == 21
+    assert plan.ok and not plan.skipped and len(plan.included) == 23
     assert read_all(hermes_source) == original  # verify never writes
 
     eng.install()
@@ -65,18 +63,9 @@ def test_zero_x_install_is_upgraded_in_place_and_removable(hermes_source: Path) 
     assert read_all(hermes_source) == original
 
 
-def test_current_hermes_files_survive_install_even_if_already_hooked(tmp_path: Path) -> None:
+def test_current_hermes_files_survive_install_even_if_already_hooked(live_source: Path) -> None:
     """Straight from the live tree (possibly carrying 0.x hooks): install, then uninstall to the stripped text."""
-    if not (HERMES_SOURCE / "gateway/run_turn_runner.py").is_file():
-        pytest.skip("modular Hermes source required")
-    root = tmp_path / "live"
-    for rel in FILES:
-        (root / rel).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(
-            Engine(HERMES_SOURCE, feishu_root=Path(os.environ["HERMES_FEISHU_SOURCE"])
-                   if "HERMES_FEISHU_SOURCE" in os.environ else None).path(rel),
-            root / rel,
-        )
+    root = live_source
     clean = {rel: strip_blocks(text) for rel, text in read_all(root).items()}
     eng = Engine(root)
     eng.install()
@@ -114,15 +103,29 @@ def _load(root: Path, rel: str, name: str, namespace: dict[str, Any]) -> Any:
     namespace.setdefault("local_viewer_route", False)
     namespace.setdefault("_finite_viewer_turn", lambda: False)
     namespace.setdefault("_NoStreamConsumer", RuntimeError)
-    module = ast.Module(body=[_callback(root, rel, name)], type_ignores=[])
-    exec(compile(ast.fix_missing_locations(module), f"<{name}>", "exec"), namespace)
-    return namespace[name]
+    # The stream callbacks share a nonlocal flag in the runner's enclosing function.
+    module = ast.parse(f"def factory():\n    segment_has_deltas = False\n    return {name}")
+    factory = module.body[0]
+    assert isinstance(factory, ast.FunctionDef)
+    factory.body.insert(1, _callback(root, rel, name))
+    exec(compile(module, f"<{name}>", "exec"), namespace)
+    return namespace["factory"]()
 
 
 @pytest.fixture
 def installed(hermes_source: Path) -> Path:
     Engine(hermes_source).install()
     return hermes_source
+
+
+def test_compat_hooks_precede_native_fallbacks(installed: Path) -> None:
+    skills = (installed / "agent/prompt_builder.py").read_text()
+    start = skills.index("def _render_skills_index(")
+    assert skills.index("HERMES_LARK_SKILLS_INDEX_BEGIN", start) < skills.index("demoted = ", start)
+    helpers = (installed / "agent/agent_runtime_helpers.py").read_text()
+    start = helpers.index("def extract_api_error_context(")
+    hook = helpers.index("HERMES_LARK_NESTED_RESET_BEGIN", start)
+    assert hook < helpers.index("body_reset(payload, keep_expired=True)", start)
 
 
 def test_delta_preserves_tts_without_duplicate_text(installed: Path) -> None:

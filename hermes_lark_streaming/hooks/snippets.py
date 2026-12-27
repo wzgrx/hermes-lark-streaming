@@ -3,7 +3,7 @@
 Each builder returns the block body without indentation or markers; ``engine`` wraps it. Semantics are
 battle-tested against real Hermes: every guard (``_run_still_current``, ``already_streamed``,
 ``stream_deltas_enabled``, ``locals().get``) and the follow-up/completion-id carrying must stay verbatim.
-Injected code imports bridge functions from ``hermes_lark_streaming.hooks.bridge`` only.
+Injected code calls the gateway bridge or the standalone compat helpers.
 """
 
 from __future__ import annotations
@@ -16,6 +16,24 @@ def _guard(name: str, indent: str = "") -> list[str]:
         f"{indent}except Exception:",
         f"{indent}    import logging as _lark_logging",
         f'{indent}    _lark_logging.getLogger("hermes_lark_streaming").exception("injected hook failed: {name}")',
+    ]
+
+
+def skills_index() -> list[str]:
+    return [
+        "try:",
+        "    from hermes_lark_streaming.compat.skills_index import compact_categories_for",
+        "    compact_categories = compact_categories_for(skills_by_category, compact_categories)",
+        *_guard("skills_index"),
+    ]
+
+
+def nested_reset() -> list[str]:
+    return [
+        "try:",
+        "    from hermes_lark_streaming.compat.nested_reset import apply_nested_reset",
+        "    apply_nested_reset(context, error)",
+        *_guard("nested_reset"),
     ]
 
 

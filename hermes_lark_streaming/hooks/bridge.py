@@ -264,7 +264,10 @@ async def on_message_completed_wait(
 @_safe(False)
 def on_message_needs_text_fallback(ctrl: Any, *, message_id: str, session_key: str | None = None) -> bool:
     """True once when CardKit failed and the gateway must send plain text."""
-    return bool(ctrl.consume_text_fallback(_mid(ctrl, message_id, session_key)))
+    if not message_id and session_key:
+        # Completion already dropped the live synthetic id.
+        return bool(ctrl.consume_synthetic_fallback(session_key))
+    return bool(message_id and ctrl.consume_text_fallback(message_id))
 
 
 @_safe_async(False)

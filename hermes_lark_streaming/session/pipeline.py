@@ -226,6 +226,10 @@ class Pipeline:
 
     def _adopt(self, session: Session, channel: CardChannel, message_id: str, card: dict[str, Any]) -> None:
         """Make ``channel`` the active card and remember which elements it already contains."""
+        prev_card_id = session.channel.card_id if session.channel is not None else None
+        if prev_card_id != channel.card_id:
+            session.recovery_attempts = 0
+            session.resync_needed = False
         session.channel = channel
         session.card_msg_id = message_id or None
         session.card_started = time.monotonic()

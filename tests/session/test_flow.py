@@ -7,8 +7,8 @@ from unittest.mock import patch
 import pytest
 
 from hermes_lark_streaming.card.render import STATUS_ID
-from hermes_lark_streaming.session.state import State
-from hermes_lark_streaming.transport import FeishuAPIError
+from hermes_lark_streaming.session.state import Session, State
+from hermes_lark_streaming.transport import DeliveryLedgerError, DeliveryStatus, FeishuAPIError
 
 from .conftest import settle, state_tag
 
@@ -87,14 +87,82 @@ async def test_creation_rejected_yields_to_gateway(make_controller, client):
     assert client.of("update_card") == []
 
 
+async def test_consuming_old_fallback_keeps_reassigned_alias(make_controller):
+    ctl = make_controller()
+    loop = asyncio.get_running_loop()
+    old = Session("om_old", "oc_1", loop, aliases=["om_shared"])
+    new = Session("om_new", "oc_1", loop, anchor_id="om_shared")
+    ctl._need_text_fallback(old)
+    ctl._need_text_fallback(new)
+    assert ctl.consume_text_fallback("om_old")
+    assert ctl._fallback["om_shared"] is ctl._fallback["om_new"]
+    assert ctl.consume_text_fallback("om_shared")
+    assert not ctl._fallback
+
+
+async def test_take_recent_locks_and_claims_once(make_controller):
+    registry = make_controller()._registry
+    registry.drop(Session("om_old", "oc_1", asyncio.get_running_loop(), session_key="sk"))
+    with patch.object(registry, "lock") as lock:
+        assert registry.take_recent("om_old") == ("oc_1", "sk")
+        lock.__enter__.assert_called_once()
+        lock.__exit__.assert_called_once()
+    assert registry.take_recent("om_old") is None
+
+
 async def test_unknown_attach_keeps_card_and_sends_one_notice(make_controller, client):
     ctl = make_controller()
     client.fail["reply_card"] = ConnectionError("lost response")
     session = await start(ctl)
     assert session.has_card and session.card_msg_id is None
+    assert session.delivery_status is DeliveryStatus.UNKNOWN
     assert client.of("send_text") and "可能已经送达" in client.of("send_text")[0]
     assert await ctl.on_completed_wait(message_id="om_1", answer="x") is True
     assert len(client.of("send_text")) == 1  # the notice is idempotent per message
+    assert not ctl.consume_text_fallback("om_1")
+
+
+async def test_ledger_failure_holds_the_answer_without_text_replay(make_controller, client):
+    ctl = make_controller()
+    with patch.object(ctl.ledger, "abegin", side_effect=DeliveryLedgerError("unavailable")):
+        session = await start(ctl)
+    assert session.ledger_unavailable and not session.has_card
+    assert await ctl.on_completed_wait(message_id="om_1", answer="private answer")
+    assert len(client.of("send_text")) == 1 and "private answer" not in client.of("send_text")[0]
+    assert not ctl.consume_text_fallback("om_1")
+
+
+async def test_recalled_card_during_finalize_does_not_trigger_text_replay(make_controller, client, monkeypatch):
+    from hermes_lark_streaming.transport import guard
+    from hermes_lark_streaming.transport.errors import MSG_RECALLED
+
+    monkeypatch.setattr(guard, "_unavailable", {})
+    ctl = make_controller()
+    session = await start(ctl)
+    client.fail["update_card"] = FeishuAPIError("recalled", MSG_RECALLED)
+    assert not await ctl.on_completed_wait(message_id="om_1", answer="reply")
+    assert session.guard.terminated and session.state is State.ABORTED
+    assert not ctl.consume_text_fallback("om_1") and not client.of("send_text")
+
+
+@pytest.mark.parametrize("reason", ["elements", "time_limit", "prompt"])
+async def test_handoff_resets_recovery_only_for_a_new_card(make_controller, client, reason):
+    ctl = make_controller()
+    session = await start(ctl)
+    await session.flusher.wait_for_flush()
+    await ctl.pipeline._recover(session, "batch_update")
+    assert session.recovery_attempts == 1
+    session.resync_needed = True
+    assert await ctl.pipeline.handoff(session, reason=reason)
+    assert session.channel.card_id == "card_2"
+    assert session.recovery_attempts == 0 and not session.resync_needed
+    await ctl.pipeline._recover(session, "stream_element")
+    assert session.recovery_attempts == 1 and session.state is State.STREAMING
+    await ctl.pipeline._recover(session, "stream_element")
+    assert session.state is State.FAILED
+    assert len([update for update in client.of("update_card") if update[0] == "card_2"]) == 1
+    assert await ctl.on_completed_wait(message_id="om_1", answer="done")
+    assert not ctl.consume_text_fallback("om_1")
 
 
 async def test_interrupt_stops_old_and_redirects_completion(make_controller, client):
@@ -107,6 +175,78 @@ async def test_interrupt_stops_old_and_redirects_completion(make_controller, cli
     ctl.on_answer(message_id="om_b", text="新的回答")
     assert await ctl.on_completed_wait(message_id="om_a", answer="新的回答") is True  # redirected
     assert ctl._sessions == {}
+
+
+async def test_failed_session_does_not_mask_interrupt_target(make_controller, client):
+    ctl = make_controller()
+    client.fail["create_card"] = FeishuAPIError("rejected", 99991)
+    old = await start(ctl, "om_a", session_key="sk", anchor_id="om_anchor")
+    assert old.state is State.FAILED
+    del client.fail["create_card"]
+    ctl.on_interrupted(old_message_id="om_a", new_message_id="om_b", chat_id="oc_1", session_key="sk")
+    target = ctl._sessions["om_b"]
+    assert await ctl.on_completed_wait(message_id="om_a", answer="新的回答")
+    assert target.state is State.COMPLETED and "新的回答" in str(client.of("update_card")[-1][2])
+    assert not ctl._sessions and not ctl._by_key and not ctl._interrupts
+    assert not ctl.consume_text_fallback("om_a")
+
+
+async def test_redirect_flushes_failed_turn_review_once_outside_registry_lock(make_controller, client):
+    ctl = make_controller()
+    sent = []
+
+    def sender(text):
+        sent.append((text, ctl._registry.lock._is_owned(), "om_a" in ctl._sessions))
+
+    async def reject_creation(card):
+        ctl.defer_background_review(message_id="om_a", text="已保存记忆", sender=sender)
+        raise FeishuAPIError("rejected", 99991)
+
+    with patch.object(client, "create_card", side_effect=reject_creation):
+        old = await start(ctl, "om_a")
+    assert old.state is State.FAILED and old.reviews and not sent
+    ctl.on_interrupted(old_message_id="om_a", new_message_id="om_b", chat_id="oc_1")
+    target = ctl._sessions["om_b"]
+    assert await ctl.on_completed_wait(message_id="om_a", answer="新的回答")
+    assert target.state is State.COMPLETED
+    assert sent == [("已保存记忆", False, False)]
+    assert old.reviews_closed and not old.reviews
+
+
+@pytest.mark.parametrize("delivered", [True, False])
+async def test_redirect_leaves_closed_reviews_to_pending_finish(make_controller, client, monkeypatch, delivered):
+    ctl = make_controller()
+    old = await start(ctl, "om_a", session_key="sk")
+    sent = []
+    assert ctl.defer_background_review(message_id="om_a", text="已保存记忆", sender=sent.append)
+    updating, resume = asyncio.Event(), asyncio.Event()
+    update_card = client.update_card
+
+    async def paused_update(channel, card):
+        if channel is old.channel:
+            updating.set()
+            await resume.wait()
+            if not delivered:
+                raise FeishuAPIError("rejected", 99991)
+        await update_card(channel, card)
+
+    monkeypatch.setattr(client, "update_card", paused_update)
+    monkeypatch.setattr("hermes_lark_streaming.session.pipeline._FINALIZE_ATTEMPTS", 1)
+    finish = asyncio.create_task(ctl.on_session_aborted(session_key="sk"))
+    try:
+        await asyncio.wait_for(updating.wait(), timeout=3)
+        assert old.reviews_closed and old.notices == ["已保存记忆"]
+        ctl.on_interrupted(old_message_id="om_a", new_message_id="om_b", chat_id="oc_1")
+        target = ctl._sessions["om_b"]
+        assert await ctl.on_completed_wait(message_id="om_a", answer="新的回答")
+        assert target.state is State.COMPLETED and not sent and old.reviews
+    finally:
+        resume.set()
+        result = await finish
+    assert result is delivered and not old.reviews
+    cards = [cid for cid, _, card in client.of("update_card") if "已保存记忆" in str(card)]
+    assert cards == (["card_1"] if delivered else [])
+    assert sent == ([] if delivered else ["已保存记忆"])
 
 
 async def test_stop_by_session_key(make_controller, client):
@@ -141,6 +281,84 @@ async def test_background_review_embeds_in_card(make_controller, client):
     assert ctl.defer_background_review(message_id="om_1", text="已保存记忆", sender=sent.append)
     assert await ctl.on_completed_wait(message_id="om_1", answer="ok") is True
     assert "已保存记忆" in str(client.of("update_card")[-1][2]) and sent == []
+
+
+@pytest.mark.parametrize("failure", ["cancelled", "rejected", "ledger"])
+async def test_creation_early_exit_releases_reviews_once_before_drop(make_controller, client, failure):
+    ctl = make_controller()
+    if failure == "cancelled":
+        client.fail["create_card"] = asyncio.CancelledError()
+    elif failure == "rejected":
+        client.fail["create_card"] = FeishuAPIError("rejected", 99991)
+    else:
+        client.fail["create_card"] = DeliveryLedgerError("unavailable")
+    ctl.on_message_started(message_id="om_1", chat_id="oc_1")
+    session = ctl._sessions["om_1"]
+    sent = []
+
+    def sender(text):
+        sent.append((text, "om_1" in ctl._sessions))
+
+    assert ctl.defer_background_review(message_id="om_1", text="已保存记忆", sender=sender)
+    assert await ctl.on_completed_wait(message_id="om_1", answer="reply") is (failure == "ledger")
+    assert sent == [("已保存记忆", True)]
+    assert session.reviews_closed and not session.reviews and not ctl._sessions
+    assert ctl.consume_text_fallback("om_1") is (failure != "ledger")
+
+
+async def test_stop_releases_reviews_before_dropping_cancelled_creation(make_controller):
+    ctl = make_controller()
+    ctl.on_message_started(message_id="om_1", chat_id="oc_1", session_key="sk")
+    session = ctl._sessions["om_1"]
+    sent = []
+
+    def sender(text):
+        sent.append((text, "om_1" in ctl._sessions))
+
+    assert ctl.defer_background_review(message_id="om_1", text="已保存记忆", sender=sender)
+    session.create_task.cancel()
+    assert not await ctl.on_session_aborted(session_key="sk")
+    assert sent == [("已保存记忆", True)]
+    assert session.reviews_closed and not session.reviews and not ctl._sessions
+
+
+async def test_standalone_preparation_failures_allow_native_delivery(make_controller, client):
+    ctl = make_controller()
+    recovered = "♻️ Recovered reply\n\n正文"
+    with patch.object(ctl, "_client_for", side_effect=TimeoutError()) as lookup:
+        with patch.object(ctl.static, "_client_for", lookup):
+            assert not await ctl.on_background_deliver(chat_id="oc_1", preview="整理", content="完成")
+        assert await ctl.on_outbound(chat_id="oc_1", content=recovered) is None
+    with patch("hermes_lark_streaming.session.notices.render_recovered", side_effect=ValueError()):
+        assert await ctl.on_outbound(chat_id="oc_1", content=recovered) is None
+    with patch.object(ctl.source, "settings", side_effect=RuntimeError()):
+        assert not await ctl.on_background_deliver(chat_id="oc_1", preview="整理", content="完成")
+        assert await ctl.on_outbound(chat_id="oc_1", content=recovered) is None
+    assert not client.of("send_card")
+
+
+@pytest.mark.parametrize("error", [ConnectionError(), TimeoutError(), FeishuAPIError("gateway timeout", 2200)])
+async def test_unknown_standalone_card_outcomes_suppress_native_replay(make_controller, client, error, caplog):
+    ctl = make_controller()
+    with patch.object(client, "send_card", side_effect=error) as send:
+        assert await ctl.on_background_deliver(chat_id="oc_1", preview="整理", content="完成")
+        receipt = await ctl.on_outbound(chat_id="oc_1", content="♻️ Recovered reply\n\n正文")
+    assert receipt and not receipt.startswith("om_")
+    assert send.await_count == 2
+    assert caplog.text.count("suppressing native replay") == 2
+
+
+async def test_rejected_standalone_cards_allow_native_delivery(make_controller, client):
+    ctl = make_controller()
+    with patch.object(client, "send_card", side_effect=FeishuAPIError("rejected", 99991)):
+        assert not await ctl.on_background_deliver(chat_id="oc_1", preview="整理", content="完成")
+        assert await ctl.on_outbound(chat_id="oc_1", content="♻️ Recovered reply\n\n正文") is None
+
+
+async def test_recovered_card_without_receipt_suppresses_replay(make_controller, client):
+    ctl = make_controller()
+    with patch.object(client, "send_card", return_value=""):
+        assert await ctl.on_outbound(chat_id="oc_1", content="♻️ Recovered reply\n\n正文")
 
 
 async def test_cron_and_background_cards(make_controller, client):

@@ -70,18 +70,18 @@ def test_hook_registration_failure_is_isolated() -> None:
     assert "on_stream_start" in ctx.hooks
 
 
-def test_hooks_filtered_by_hermes_valid_hooks(monkeypatch: pytest.MonkeyPatch) -> None:
-    module = ModuleType("hermes_cli.plugins")
-    module.VALID_HOOKS = {"on_stream_start", "pre_api_request"}  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "hermes_cli.plugins", module)
+def test_sdk_capability_does_not_filter_context_registration(monkeypatch: pytest.MonkeyPatch) -> None:
+    stream = SimpleNamespace(started=SimpleNamespace(name="on_stream_start"))
+    monkeypatch.setitem(sys.modules, "hermes_sdk.hooks", SimpleNamespace(stream=stream))
     ctx = Context()
     native.register(ctx)
-    assert set(ctx.hooks) == {"on_stream_start", "pre_api_request"}
+    assert tuple(ctx.hooks) == native.OBSERVER_HOOKS + native.TELEMETRY_HOOKS
+    assert native.runtime_capability()["observer_hooks"] == ["on_stream_start"]
     assert native.runtime_capability()["missing"] == [n for n in native.OBSERVER_HOOKS if n != "on_stream_start"]
 
 
 def test_runtime_capability_without_hermes(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setitem(sys.modules, "hermes_cli.plugins", None)
+    monkeypatch.setitem(sys.modules, "hermes_sdk.hooks", None)
     assert native.runtime_capability()["available"] is False
 
 
@@ -147,15 +147,19 @@ def test_execution_observer_is_transparent_on_observer_failure(details: Mock) ->
     failing.assert_called_once_with()
 
 
-def test_execution_registration_is_capability_gated(monkeypatch: pytest.MonkeyPatch) -> None:
-    module = ModuleType("hermes_cli.middleware")
-    monkeypatch.setitem(sys.modules, "hermes_cli.middleware", module)
+def test_execution_registration_uses_context() -> None:
     ctx = SimpleNamespace(register_middleware=Mock())
-    module.VALID_MIDDLEWARE = set()  # type: ignore[attr-defined]
-    assert not native.register_execution(ctx) and not native.register_execution(object())
-    module.VALID_MIDDLEWARE = {"llm_execution"}  # type: ignore[attr-defined]
+    assert not native.register_execution(object())
     assert native.register_execution(ctx)
     ctx.register_middleware.assert_called_once_with("llm_execution", native.execution_observer)
+    ctx.register_middleware.side_effect = ValueError("unsupported")
+    assert not native.register_execution(ctx)
+
+
+def test_execution_forwards_complete_provider_payload(details: Mock) -> None:
+    payload = {"base_url": "https://example.org/provider/v1", "request": {"model": "m", "max_tokens": 128}}
+    native.execution_observer(next_call=lambda: None, **payload)
+    details.assert_called_once_with("llm_execution", payload, session_key=None)
 
 
 def test_native_renderer_adapter_delegates(controller: Mock) -> None:

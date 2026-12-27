@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import os
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -13,7 +14,7 @@ from .engine import Engine, PatchError
 
 COMMANDS = ("verify", "install", "uninstall", "restore", "status")
 USAGE = """\
-  install    Inject hooks into Hermes gateway/run_*.py and cron/scheduler_delivery.py
+  install    Inject hooks into Hermes and the Feishu adapter
   uninstall  Remove injected hooks (also removes 0.x markers)
   restore    Remove hooks; fall back to the clean backup if markers are malformed
   status     Show injection status
@@ -23,21 +24,34 @@ USAGE = """\
 
 def load_hermes_environment() -> None:
     """Load the active Hermes profile environment for standalone CLI commands."""
-    try:
-        loader = importlib.import_module("hermes_cli.env_loader")
-    except ImportError:
+    env_path = locate.hermes_home() / ".env"
+    if not env_path.is_file():
         return
-    loader.load_hermes_dotenv(hermes_home=locate.hermes_home())
+    try:
+        dotenv = importlib.import_module("dotenv")
+    except ImportError:
+        for line in env_path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            key, sep, value = line.removeprefix("export ").partition("=")
+            key, value = key.strip(), value.strip()
+            if not sep or not key:
+                continue
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+                value = value[1:-1]
+            os.environ.setdefault(key, value)
+    else:
+        dotenv.load_dotenv(env_path, override=False)
 
 
 def _engine(root: Path | None, feishu_root: Path | None = None) -> Engine | None:
     try:
-        # An explicit test/code root never falls through to the user's plugin.
-        if root is None and feishu_root is None:
-            installed = locate.hermes_home() / "plugins/feishu"
-            if (installed / "adapter.py").is_file():
-                feishu_root = installed
-        return Engine(locate.find_root(root), feishu_root=feishu_root)
+        resolved_root = locate.find_root(root)
+        platform = locate.find_feishu_root(
+            resolved_root, feishu_root, allow_installed=root is None and feishu_root is None
+        )
+        return Engine(resolved_root, feishu_root=platform)
     except (locate.LayoutError, PatchError, OSError) as exc:
         print(f"Error: {exc}")
         return None
@@ -101,7 +115,12 @@ def cmd_status(engine: Engine) -> int:
     print(f"Target:  {status.root}")
     for item in status.items:
         label = item.name.lower()
-        where = Path(item.file).name if item.present else ("MISSING" if not item.count else f"DUPLICATED x{item.count}")
+        if item.present:
+            where = Path(item.file).name
+        elif item.count:
+            where = f"DUPLICATED x{item.count}"
+        else:
+            where = "SKIPPED" if item.skipped else "MISSING"
         print(f"  {label}: {where}")
     if status.unknown_markers:
         print(f"Unknown markers: {', '.join(status.unknown_markers)}")
@@ -132,7 +151,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("command", choices=COMMANDS)
     parser.add_argument("--root", type=Path, default=None, help="Hermes code root (default: auto-detect)")
     parser.add_argument("--feishu-root", type=Path, default=None,
-                        help="Extracted Feishu platform plugin root; default uses the installed plugin")
+                        help="Extracted Feishu platform plugin root; auto-detection prefers the bundled adapter")
     args = parser.parse_args(list(sys.argv[1:] if argv is None else argv))
     engine = _engine(args.root, args.feishu_root)
     if engine is None:

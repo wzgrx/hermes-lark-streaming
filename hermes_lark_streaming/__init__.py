@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__version__ = "1.15.4"
+__version__ = "1.16.0"
 
 
 def register(ctx: object) -> None:

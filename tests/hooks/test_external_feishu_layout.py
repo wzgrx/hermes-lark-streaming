@@ -42,9 +42,13 @@ def test_cli_default_uses_installed_platform_but_explicit_root_stays_isolated(he
     home = tmp_path / "home"
     platform = home / "plugins/feishu"
     platform.mkdir(parents=True)
-    shutil.move(hermes_source / FEISHU_ADAPTER, platform / "adapter.py")
+    embedded = hermes_source / FEISHU_ADAPTER
+    shutil.copy2(embedded, platform / "adapter.py")
     monkeypatch.setattr(cli.locate, "hermes_home", lambda: home)
     monkeypatch.setattr(cli.locate, "find_root", lambda root: root or hermes_source)
+    assert cli._engine(None).path(FEISHU_ADAPTER) == embedded
+    assert cli._engine(hermes_source, platform).path(FEISHU_ADAPTER) == platform / "adapter.py"
+    embedded.unlink()
     explicit = cli._engine(hermes_source)
     assert explicit is not None and not explicit.path(FEISHU_ADAPTER).exists()
     automatic = cli._engine(None)

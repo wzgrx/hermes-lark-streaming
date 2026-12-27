@@ -108,6 +108,7 @@ class ItemStatus:
     file: str
     count: int
     optional: bool
+    skipped: bool = False
 
     @property
     def present(self) -> bool:
@@ -221,23 +222,26 @@ class Engine:
     def status(self) -> Status:
         before = self._read()
         text = "\n".join(before.values())
+        try:
+            plan = self.plan()
+            skipped = plan.skipped
+            up_to_date = plan.ok and not plan.changed
+        except PatchError:
+            skipped = {}
+            up_to_date = False
         items = tuple(
             ItemStatus(
                 i.name,
                 i.file,
                 before.get(self.path(i.file), "").count(i.begin),
                 i.optional,
+                skipped=i.optional and (self.path(i.file) not in before or i.name in skipped),
             )
             for i in self.table
         )
         known = {i.name for i in self.table}
         seen = {m.group(1) for line in text.splitlines() if (m := _MARKER_RE.match(line.strip()))}
         unknown = tuple(sorted(seen - known))
-        try:
-            plan = self.plan()
-            up_to_date = plan.ok and not plan.changed
-        except PatchError:
-            up_to_date = False
         return Status(self.root, items, unknown, up_to_date)
 
     def install(self) -> Plan:

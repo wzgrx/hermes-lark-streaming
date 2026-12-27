@@ -10,7 +10,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from . import snippets
-from .locators import AfterAssign, AfterStopCommand, Before, FuncBody, Locator
+from .locators import AfterAssign, AfterStopCommand, Before, BeforeInFunc, FuncBody, Locator
 
 MARKER_PREFIX = "HERMES_LARK"
 
@@ -186,6 +186,29 @@ INJECTIONS: tuple[Injection, ...] = (
         (FuncBody("delete_message"),),
         snippets.outbound_delete,
         ("on_outbound_delete",),
+        optional=True,
+    ),
+    Injection(
+        "SKILLS_INDEX",
+        "agent/prompt_builder.py",
+        (FuncBody("_render_skills_index"),),
+        snippets.skills_index,
+        ("compat.skills_index.compact_categories_for",),
+        optional=True,
+    ),
+    Injection(
+        "NESTED_RESET",
+        "agent/agent_runtime_helpers.py",
+        (
+            BeforeInFunc(
+                "extract_api_error_context",
+                'if "reset_at" not in context and isinstance(payload, dict) '
+                'and ("reset_at" in payload or "resets_at" in payload):',
+            ),
+            BeforeInFunc("extract_api_error_context", "return context"),
+        ),
+        snippets.nested_reset,
+        ("compat.nested_reset.apply_nested_reset",),
         optional=True,
     ),
 )

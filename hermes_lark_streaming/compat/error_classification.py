@@ -56,11 +56,5 @@ def register(ctx: object) -> bool:
     register_hook = getattr(ctx, "register_hook", None)
     if not callable(register_hook):
         return False
-    try:
-        from hermes_cli.plugins import VALID_HOOKS  # type: ignore[import-not-found]
-    except ImportError:
-        return False
-    if HOOK not in VALID_HOOKS:
-        return False
     register_hook(HOOK, classify)
     return True

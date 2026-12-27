@@ -20,8 +20,16 @@ config ◀── 所有层只读
 | `transport/` | CardKit 客户端、序号通道、重试、投递台账、运行中卡片登记、节流、图片、媒体 |
 | `session/` | 每条消息的状态机、时间线块、工具追踪、换卡、打断/审批/clarify、定时任务与后台投递 |
 | `hooks/` | 对 Hermes 的唯一接入点(声明式 AST 注入表 + 引擎 + 原生观察钩子) |
-| `compat/` | 原先打在 Hermes 上的本地补丁:日志脱敏、OpenCode Go 403 轮换、技能索引只列名称 |
+| `compat/` | 日志脱敏、OpenCode Go 403/429 分类、技能索引精简和嵌套重置时间提取 |
 | `config.py` `__main__.py` | 配置解析、`--run-module` 命令(verify / install / uninstall / status) |
+
+## 会话与投递
+
+- `session/controller.py` 保留 `Controller` 的公开入口，协调创建、收尾、打断和跨线程调度。
+- `session/registry.py` 的 `SessionRegistry` 管理消息与会话索引、折叠别名、打断重定向、近期会话、后台子代理跟踪和超时清理。控制器与注册表共享索引和锁。
+- 文本回退按轮次登记原消息、回复锚点和所有折叠别名。消费任一 ID 时，只清理仍指向同一组的键。没有外部消息 ID 的 synthetic 轮次另用会话键查找回退组，清除运行中映射后仍能消费一次。
+- `session/notices.py` 的 `NoticeRouter` 处理平台提示的折入、编辑和删除，缓冲后台 review 并在收尾时决定是否交还原发送方。后台任务和 Cron 的独立投递交给 `StaticDelivery`。
+- `session/pipeline.py` 的 `Pipeline` 负责流式卡片写入。换到不同 `card_id` 时清零恢复次数和待同步标记，同卡重建保留恢复次数，连续恢复最多一次。
 
 ## 数据契约
 
@@ -33,8 +41,8 @@ config ◀── 所有层只读
 ## 不变的行为约束(来自 legacy 测试与线上事故)
 
 1. 单写通道:一张卡片同一时间只有一个写入者,`sequence` 严格递增;飞书明确拒绝时序号可重用,结果不明(超时、取消)时跳过该序号,遇 300317 跳号重试一次。
-2. 创建失败交还 Hermes 默认回复;投递结果 `unknown` 不冒充成功,不自动重发。
-3. 流式 10 分钟到期:8 分钟轮转,遇 300309 恢复;旧卡保留完整终态。
+2. 明确建卡失败且未挂卡时交还 Hermes 文本回复。已挂卡、投递结果为 `UNKNOWN`、台账不可用或撤回保护触发时，均不额外登记文本回退。
+3. 流式窗口结束后默认在原卡上局部更新。启用轮转时可在 8 分钟换卡，旧卡保留完整终态。
 4. 元素上限 200:接近时拆卡,旧卡封存,仅最后一张带页脚/详情。
 5. 打断(A→B→C)、`/stop`、排队后续、审批/clarify 边界、后台任务、Cron 投递均保持语义。
 6. 消息被删除/撤回后停止更新。
@@ -44,6 +52,8 @@ config ◀── 所有层只读
 
 ## 接入层(hooks)
 
-Hermes 0.21.x 暂无“流式渲染器”协议;原生钩子只能观察且不带 chat/message id,因此仍以可逆的 AST 注入作为卡片所有者。
-重写后注入点改为一张声明式表(锚点、插入片段、回调名),由同一个引擎编译、写入、校验、回滚;原生观察钩子仅用于遥测。
-Hermes 已有结构化事件契约(`gateway/stream_events.py`、`render_message_event`、`format_tool_event`),后续可评估用适配器包装替代文本注入。
+插件要求 Hermes `>=0.22`。原生观察钩子和执行中间件转发遥测。当前卡片投递由可逆 AST 注入接管，`hooks/table.py` 声明 23 处注入点，由同一引擎定位、编译、写入、校验和回滚。
+
+其中 17 处为必需项，6 处为可选项，分别是 `CRON_DELIVER`、`OUTBOUND_SEND`、`OUTBOUND_EDIT`、`OUTBOUND_DELETE`、`SKILLS_INDEX` 和 `NESTED_RESET`。自动定位优先使用内置飞书适配器，显式指定 Hermes 根目录时只使用该目录或显式指定的飞书根目录。
+
+`compat.register` 只安装日志过滤器并注册 OpenCode Go 错误分类钩子，无运行期核心函数重绑定。`SKILLS_INDEX` 在技能索引函数入口调整 `compact_categories`，`NESTED_RESET` 在过期时间兜底前补充缺失的 `reset_at`。
