@@ -59,6 +59,7 @@ from .errors import (
     api_error,
 )
 from .limits import compact_card, inspect_card
+from .reply_route import is_thread_id
 from .telemetry import metrics
 
 _logger = logging.getLogger("hermes_lark_streaming")
@@ -373,18 +374,17 @@ class CardKitClient:
         chat_id: str | None,
         reply_to: str | None,
         request_uuid: str | None,
+        reply_in_thread: bool = False,
     ) -> str:
         """Create (chat_id) or reply (reply_to) a message; the UUID is fixed before any retry."""
+        if is_thread_id(reply_to):
+            raise ValueError("omt_ thread_id cannot be used as reply_to message_id")
         request_uuid = request_uuid or uuid.uuid4().hex
         if reply_to:
-            reply = (
-                ReplyMessageRequest.builder()
-                .message_id(reply_to)
-                .request_body(
-                    ReplyMessageRequestBody.builder().msg_type(msg_type).content(content).uuid(request_uuid).build()
-                )
-                .build()
-            )
+            body = ReplyMessageRequestBody.builder().msg_type(msg_type).content(content).uuid(request_uuid)
+            if reply_in_thread:
+                body = body.reply_in_thread(True)
+            reply = ReplyMessageRequest.builder().message_id(reply_to).request_body(body.build()).build()
             resp = await self._call(operation, lambda: self._sdk.im.v1.message.areply(reply))
         else:
             if not chat_id:
@@ -413,6 +413,7 @@ class CardKitClient:
         card: dict[str, Any],
         *,
         reply_to: str | None = None,
+        reply_in_thread: bool = False,
         request_uuid: str | None = None,
     ) -> str:
         """Send an inline-JSON card (cron/background); returns message_id."""
@@ -422,6 +423,7 @@ class CardKitClient:
             _card_dumps(card),
             chat_id=chat_id,
             reply_to=reply_to,
+            reply_in_thread=reply_in_thread,
             request_uuid=request_uuid,
         )
 
@@ -439,7 +441,14 @@ class CardKitClient:
             request_uuid=request_uuid,
         )
 
-    async def reply_card(self, message_id: str, channel: CardChannel | str, *, request_uuid: str | None = None) -> str:
+    async def reply_card(
+        self,
+        message_id: str,
+        channel: CardChannel | str,
+        *,
+        reply_in_thread: bool = False,
+        request_uuid: str | None = None,
+    ) -> str:
         """Reply to ``message_id`` with a CardKit card entity; returns the card message_id."""
         card_id = channel if isinstance(channel, str) else channel.card_id
         return await self._send_message(
@@ -448,6 +457,7 @@ class CardKitClient:
             _dumps({"type": "card", "data": {"card_id": card_id}}),
             chat_id=None,
             reply_to=message_id,
+            reply_in_thread=reply_in_thread,
             request_uuid=request_uuid,
         )
 
@@ -459,7 +469,13 @@ class CardKitClient:
         )
 
     async def send_file(
-        self, chat_id: str, file_key: str, *, reply_to: str | None = None, request_uuid: str | None = None
+        self,
+        chat_id: str,
+        file_key: str,
+        *,
+        reply_to: str | None = None,
+        reply_in_thread: bool = False,
+        request_uuid: str | None = None,
     ) -> str:
         return await self._send_message(
             "send_file",
@@ -467,11 +483,18 @@ class CardKitClient:
             _dumps({"file_key": file_key}),
             chat_id=chat_id,
             reply_to=reply_to,
+            reply_in_thread=reply_in_thread,
             request_uuid=request_uuid,
         )
 
     async def send_image(
-        self, chat_id: str, image_key: str, *, reply_to: str | None = None, request_uuid: str | None = None
+        self,
+        chat_id: str,
+        image_key: str,
+        *,
+        reply_to: str | None = None,
+        reply_in_thread: bool = False,
+        request_uuid: str | None = None,
     ) -> str:
         """Send an inline image message from an ``image_key``."""
         return await self._send_message(
@@ -480,6 +503,7 @@ class CardKitClient:
             _dumps({"image_key": image_key}),
             chat_id=chat_id,
             reply_to=reply_to,
+            reply_in_thread=reply_in_thread,
             request_uuid=request_uuid,
         )
 

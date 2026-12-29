@@ -6,14 +6,15 @@ import ast
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import Mock, call, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 import pytest
 
+from hermes_lark_streaming.hooks import native, snippets
 from hermes_lark_streaming.hooks.engine import BACKUP_SUFFIX, Engine, PatchError, strip_blocks
 from hermes_lark_streaming.hooks.table import INJECTIONS
 
-from .conftest import FILES
+from .conftest import FILES, indented
 
 
 def read_all(root: Path) -> dict[str, str]:
@@ -104,7 +105,7 @@ def _load(root: Path, rel: str, name: str, namespace: dict[str, Any]) -> Any:
     namespace.setdefault("_finite_viewer_turn", lambda: False)
     namespace.setdefault("_NoStreamConsumer", RuntimeError)
     # The stream callbacks share a nonlocal flag in the runner's enclosing function.
-    module = ast.parse(f"def factory():\n    segment_has_deltas = False\n    return {name}")
+    module = ast.parse(f"def factory(self=self):\n    segment_has_deltas = False\n    return {name}")
     factory = module.body[0]
     assert isinstance(factory, ast.FunctionDef)
     factory.body.insert(1, _callback(root, rel, name))
@@ -116,6 +117,84 @@ def _load(root: Path, rel: str, name: str, namespace: dict[str, Any]) -> Any:
 def installed(hermes_source: Path) -> Path:
     Engine(hermes_source).install()
     return hermes_source
+
+
+def test_turn_hooks_follow_gateway_checks(installed: Path) -> None:
+    turn = (installed / "gateway/run_turn.py").read_text()
+    assert turn.index("await run_preagent_setup(") < turn.index("HERMES_LARK_START_BEGIN")
+    assert turn.split("HERMES_LARK_START_END")[1].lstrip().startswith("history, message_text = prepared.history")
+    assert turn.rindex("self._followup_superseded(") < turn.index("HERMES_LARK_INTERRUPT_BEGIN")
+    assert turn.split("HERMES_LARK_INTERRUPT_END")[1].lstrip().startswith("followup_result = await self._run_agent(")
+    first = turn.split("def _run_agent_deliver_first_response(")[1].split("async def ")[0]
+    assert first.index("if turn_ctx.mute_notification_reply:") < first.index("HERMES_LARK_FOLLOWUP_COMPLETE_BEGIN")
+    assert first.split("HERMES_LARK_FOLLOWUP_COMPLETE_END")[1].lstrip().startswith("if first_response:")
+
+
+async def test_queued_answer_keeps_history_and_honours_silence(controller: Mock) -> None:
+    controller.on_completed_wait = AsyncMock(return_value=True)
+    scope = {"turn_ctx": SimpleNamespace(event_message_id="m")}
+    exec(
+        "async def deliver(result, first_response, _silent):\n"
+        f"{indented(snippets.followup_complete)}    return first_response",
+        scope,
+    )
+    result = {"final_response": "raw"}
+    await scope["deliver"](result, "silent marker", True)
+    controller.on_aborted.assert_called_once_with(message_id="m")
+    await scope["deliver"](result, "", False)
+    controller.on_completed_wait.assert_not_awaited()
+    assert await scope["deliver"](result, "for author", False) == ""
+    assert controller.on_completed_wait.await_args.kwargs["answer"] == "for author"
+    assert result == {"final_response": "raw", "response_previewed": True, "already_sent": True,
+                      "media_already_delivered": True}
+    flags = {"partial": True, "answer_kept": True, "completed": False}
+    await scope["deliver"](flags.copy(), "partial", False)
+    assert flags.items() <= controller.on_completed_wait.await_args.kwargs.items()
+    await scope["deliver"]({"failed": True}, "error", False)
+    assert controller.on_completed_wait.await_args.kwargs["deliver_all_media"] is False
+
+
+def test_interrupt_aborts_predecessor_before_queued_start(controller: Mock) -> None:
+    source = SimpleNamespace(platform=SimpleNamespace(value="feishu"), chat_id="c")
+    exec("\n".join(snippets.interrupt()), {
+        "source": source, "turn_ctx": SimpleNamespace(event_message_id="m"), "result": {},
+        "pending_event": SimpleNamespace(message_id="n"), "next_message_id": "n",
+    })
+    controller.assert_has_calls([call.on_aborted(message_id="m"), call.on_message_started(
+        message_id="n", chat_id="c", anchor_id="n", session_key=None, text="")])
+
+
+async def test_silent_completion_aborts_without_fallback(controller: Mock) -> None:
+    scope: dict[str, Any] = {"event": SimpleNamespace(message_id="m"), "_turn_seconds": 1}
+    exec(
+        f"async def finish(agent_result, _intentional_silence, response='silent marker', _footer_line=''):\n"
+        f"{indented(snippets.complete)}",
+        scope,
+    )
+    result: dict[str, Any] = {}
+    await scope["finish"](result, True)
+    controller.on_aborted.assert_called_once_with(message_id="m")
+    controller.on_completed_wait.assert_not_called()
+    controller.consume_text_fallback.assert_not_called()
+    assert "already_sent" not in result
+
+
+def test_reasoning_keeps_api_observer(controller: Mock) -> None:
+    previous = Mock()
+    agent = SimpleNamespace(reasoning_callback=previous)
+    ctx = SimpleNamespace(event_message_id="m", _run_still_current=lambda: True)
+    exec("\n".join(snippets.reasoning()), {"agent": agent, "ctx": ctx})
+    agent.reasoning_callback("thought")
+    previous.assert_called_once_with("thought")
+    controller.on_reasoning.assert_called_once_with(message_id="m", text="thought")
+
+
+def test_native_observers_notify_active_session(controller: Mock) -> None:
+    native.HermesObserverBridge.agent_loop_stopped(session_key="s", reason="stop")
+    controller.on_loop_stopped.assert_called_once_with(session_key="s", reason="stop")
+    with patch.object(native, "session_key", return_value="s"):
+        native.HermesObserverBridge.post_approval_response(choice="timeout")
+    controller.on_approval_settled.assert_called_once_with(session_key="s")
 
 
 def test_compat_hooks_precede_native_fallbacks(installed: Path) -> None:
@@ -136,11 +215,12 @@ def test_delta_preserves_tts_without_duplicate_text(installed: Path) -> None:
     )
     from typing import Optional
 
-    namespace = {"ctx": ctx, "stts": stts, "delta_sinks": [native, stts], "Optional": Optional}
+    namespace = {"ctx": ctx, "stts": stts, "delta_sinks": [native, stts], "Optional": Optional, "self": Mock()}
     callback = _load(installed, "gateway/run_turn_runner.py", "stream_delta_cb", namespace)
     with patch("hermes_lark_streaming.hooks.bridge.on_answer_delta", return_value=True) as hook:
         callback("hello")
     hook.assert_called_once_with(message_id="message-1", text="hello", session_key=None)
+    namespace["self"]._publish_execution.assert_called_once_with("message.delta", {"text": "hello"})
     stts.on_delta.assert_called_once_with("hello")
     native.on_delta.assert_not_called()
     assert native.stream_deltas_enabled is False
@@ -176,10 +256,17 @@ def test_flush_signal_reaches_native_and_tts(installed: Path) -> None:
 def test_commentary_keeps_tts_segment_boundaries(installed: Path, already_streamed: bool) -> None:
     native, stts = Mock(), Mock()
     ctx = SimpleNamespace(event_message_id="m", _run_still_current=lambda: True)
-    namespace = {"ctx": ctx, "stts": stts, "stream_consumer": native}
+    namespace = {"ctx": ctx, "stts": stts, "stream_consumer": native, "self": Mock()}
     callback = _load(installed, "gateway/run_turn_runner.py", "interim_assistant_cb", namespace)
     with patch("hermes_lark_streaming.hooks.bridge.on_thinking_delta", return_value=True) as hook:
         callback("commentary", already_streamed=already_streamed)
+    runner_src = (installed / "gateway/run_turn_runner.py").read_text()
+    cb_node = _callback(installed, "gateway/run_turn_runner.py", "interim_assistant_cb")
+    native_tail = (ast.get_source_segment(runner_src, cb_node) or "").split("# HERMES_LARK_THINKING_END", 1)[-1]
+    if not already_streamed or "if local_viewer_route and" not in native_tail:
+        namespace["self"]._publish_execution.assert_called_once_with(
+            "message.interim", {"text": "commentary", "already_streamed": already_streamed}
+        )
     if already_streamed:
         hook.assert_not_called()
         stts.on_delta.assert_called_once_with(None)
@@ -208,7 +295,19 @@ def test_cron_hook_requires_message_id_evidence(installed: Path) -> None:
     )
 
 
-def test_feishu_send_hands_notices_to_the_running_card(installed: Path) -> None:
+def test_cron_counts_only_verified_deliveries(controller: Mock) -> None:
+    target = SimpleNamespace(platform_name="feishu", chat_id="c", transport=None, in_channel_surface=False,
+                             thread_id=None, force_document=True, mirror_text="", origin_user_id=None,
+                             mirror_this_target=False, where="c")
+    scope = {"t": target, "job": {}, "cleaned_delivery_content": "text", "loop": None,
+             "_maybe_mirror_cron_delivery": Mock(), "unverified_targets": []}
+    controller.on_cron_deliver.side_effect = [{"message_id": "om_1"}, True]
+    exec(f"reached = 0\nfor _ in range(2):\n{indented(snippets.cron_deliver)}", scope)
+    assert scope["reached"] == 1 and scope["unverified_targets"] == ["c"]
+    assert controller.on_cron_deliver.call_args.kwargs["force_document"] is True
+
+
+def test_feishu_send_hands_notices_to_the_running_card(installed: Path, controller: Mock) -> None:
     import asyncio
 
     class Result:
@@ -220,13 +319,14 @@ def test_feishu_send_hands_notices_to_the_running_card(installed: Path) -> None:
 
     send = _load(installed, adapter, "send", {"SendResult": Result, "Optional": Optional, "Any": Any})
     me = SimpleNamespace(_client=None)
-    from unittest.mock import AsyncMock
-
     taken = AsyncMock(return_value="lark-notice-1")
     with patch("hermes_lark_streaming.hooks.bridge.on_outbound_text", taken):
         folded = asyncio.run(send(me, "oc_1", "↪ Redirected current run", reply_to="om_2"))
     taken.assert_awaited_once_with(chat_id="oc_1", content="↪ Redirected current run", reply_to="om_2")
     assert folded.success and folded.message_id == "lark-notice-1"
+    controller.on_outbound = AsyncMock(return_value="topic-notice")
+    asyncio.run(send(me, "oc_1", "notice", metadata={"thread_id": "omt_a"}))
+    assert controller.on_outbound.await_args.kwargs["metadata"] == {"thread_id": "omt_a"}
     with patch("hermes_lark_streaming.hooks.bridge.on_outbound_text", AsyncMock(return_value=None)):
         native = asyncio.run(send(me, "oc_1", "hello"))
     assert native.success is False and native.error == "Not connected"  # the adapter's own path ran

@@ -23,6 +23,7 @@ from typing import Protocol
 
 from .errors import classify_delivery_failure
 from .ledger import DeliveryLedger, DeliveryStatus
+from .reply_route import is_thread_id
 
 _logger = logging.getLogger("hermes_lark_streaming")
 
@@ -35,11 +36,23 @@ class MediaClient(Protocol):
     async def upload_file(self, file_path: str, *, file_type: str = "stream") -> str | None: ...
 
     async def send_image(
-        self, chat_id: str, image_key: str, *, reply_to: str | None = None, request_uuid: str | None = None
+        self,
+        chat_id: str,
+        image_key: str,
+        *,
+        reply_to: str | None = None,
+        reply_in_thread: bool = False,
+        request_uuid: str | None = None,
     ) -> str: ...
 
     async def send_file(
-        self, chat_id: str, file_key: str, *, reply_to: str | None = None, request_uuid: str | None = None
+        self,
+        chat_id: str,
+        file_key: str,
+        *,
+        reply_to: str | None = None,
+        reply_in_thread: bool = False,
+        request_uuid: str | None = None,
     ) -> str: ...
 
 
@@ -334,6 +347,9 @@ async def deliver_media_files(
     paths: list[str],
     *,
     reply_to_message_id: str | None = None,
+    reply_to: str | None = None,
+    reply_in_thread: bool = False,
+    force_document: bool = False,
     delivery_key_prefix: str = "",
     ledger: DeliveryLedger | None = None,
 ) -> int:
@@ -344,6 +360,10 @@ async def deliver_media_files(
     """
     if not chat_id or not paths:
         return 0
+    reply_to = reply_to or reply_to_message_id
+    if is_thread_id(reply_to):
+        raise ValueError("omt_ thread_id cannot be used as reply_to message_id")
+    thread_options = {"reply_in_thread": True} if reply_in_thread else {}
     if delivery_key_prefix and ledger is None:
         raise ValueError("delivery ledger required for keyed media delivery")
     selected_paths = paths[:MAX_MEDIA_FILES_PER_TURN]
@@ -369,7 +389,8 @@ async def deliver_media_files(
                 previous = await ledger.aget(key)
                 if previous is not None and previous.status in {DeliveryStatus.DELIVERED, DeliveryStatus.UNKNOWN}:
                     continue
-            image_key = await client.upload_local_image(path) if _is_image_path(path) else None
+            inline_image = not force_document and _is_image_path(path)
+            image_key = await client.upload_local_image(path) if inline_image else None
             file_key: str | None = None
             if not image_key:
                 file_type = FEISHU_FILE_TYPES.get(Path(path).suffix.lower(), "stream")
@@ -387,12 +408,12 @@ async def deliver_media_files(
                 if image_key:
                     # 图片走 image 消息:聊天里直接内联显示,而不是一个文件卡片。
                     message_id = await client.send_image(
-                        chat_id, image_key, reply_to=reply_to_message_id, request_uuid=request_uuid
+                        chat_id, image_key, reply_to=reply_to, request_uuid=request_uuid, **thread_options
                     )
                 else:
                     assert file_key is not None
                     message_id = await client.send_file(
-                        chat_id, file_key, reply_to=reply_to_message_id, request_uuid=request_uuid
+                        chat_id, file_key, reply_to=reply_to, request_uuid=request_uuid, **thread_options
                     )
                 if not message_id:
                     raise RuntimeError("media send returned no message_id")

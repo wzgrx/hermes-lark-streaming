@@ -17,32 +17,38 @@ import uuid
 from collections.abc import Callable, Coroutine
 from concurrent.futures import CancelledError
 from concurrent.futures import Future as ConcurrentFuture
-from datetime import datetime
 from pathlib import Path
 from typing import Any
-from zoneinfo import ZoneInfo
 
-from ..card.model import Footer, Phase, TodoItem
+from ..card.model import Phase, TodoItem
 from ..config import ConfigSource, hermes_home
 from ..details import DetailsCollector, DetailsConfig, TurnTelemetry, observe_history
-from ..details.account_catalog import ENDPOINTS
-from ..details.pool import Bench, bench_info, pool_route, pool_status
+from ..details.account_catalog import ENDPOINTS as ENDPOINTS
+from ..details.pool import bench_info as bench_info
+from ..details.pool import pool_route as pool_route
+from ..details.pool import pool_status as pool_status
 from ..details.providers import short_name, with_canonical_provider
-from ..details.sections.usage import error_kind
 from ..metrics import metrics
 from ..transport import CardKitClient, ClientConfig, DeliveryLedger
-from ..transport.media import deliver_media_files, extract_media_paths, media_paths_to_deliver
+from ..transport.media import deliver_media_files as deliver_media_files
+from ..transport.media import extract_media_paths as extract_media_paths
+from ..transport.media import media_paths_to_deliver as media_paths_to_deliver
 from ..transport.open_cards import OPEN_CARDS_FILE, OpenCards
+from ..transport.reply_route import ReplyRoute
 from ..transport.routing import BotRegistry
-from . import jobs
-from .agents import SUBAGENT_EVENTS
+from . import jobs, turn_metadata
+from .agents import SUBAGENT_EVENTS as SUBAGENT_EVENTS
+from .background import BackgroundCoordinator
+from .completion import CompletionRunner
 from .notices import NoticeRouter
 from .pipeline import Pipeline, Runtime, guard_for
+from .quota_watch import QuotaWatcher
 from .registry import SessionRegistry
 from .state import Session, State
 from .static import StaticDelivery
 from .synthetic import delegation_batch, synthetic_note
-from .text import split_reasoning_text, strip_reasoning_tags
+from .turn_metadata import _int as _int
+from .turn_metadata import _provider
 
 _logger = logging.getLogger("hermes_lark_streaming")
 _CARD_CREATION_WAIT_SEC = 10.0
@@ -82,9 +88,9 @@ class Controller:
         self._watch: Any = None  # the quota spike watch task, started with the first turn
         self._usage_seen: dict[str, list[tuple[float, float]]] = {}  # key label -> (when, 5h used %)
         self._alerted: dict[str, float] = {}
-        self._prompts: dict[str, tuple[str, str]] = {}  # user message id -> (chat, text) of its turn
+        self._prompts: dict[str, tuple[ReplyRoute, str]] = {}
         self._retried: dict[str, float] = {}  # turn -> when its retry button last resent it
-        self._retry_anchor: dict[str, str] = {}  # a retry click's event id -> the message it resends
+        self._retry_anchor: dict[str, ReplyRoute] = {}  # retry click -> original reply route
         self._loop: asyncio.AbstractEventLoop | None = None
         self.details_config = DetailsConfig.from_mapping(self.source.settings().details)
         self.collector = DetailsCollector(self.details_config)
@@ -96,7 +102,9 @@ class Controller:
         self.static = StaticDelivery(self.ledger, self._client_for)
         self._notices = NoticeRouter(self)
 
-    # ------------------------------------------------------------------ plumbing
+        self._quota = QuotaWatcher(self)
+        self._completion = CompletionRunner(self)
+        self._coordinator = BackgroundCoordinator(self)
 
     @property
     def enabled(self) -> bool:
@@ -180,17 +188,26 @@ class Controller:
             if (session := self._active(message_id)) is not None:
                 return session
             loop = self._get_loop()
-            if loop is None or (seen := self._registry.take_recent(message_id)) is None:
+            if loop is None or (seen := self._registry.take_recent_route(message_id)) is None:
                 return None
-            session = self._new_session(message_id, seen[0], loop, anchor_id=None, session_key=seen[1])
+            chat_id, session_key, anchor_id, thread_id, reply_in_thread = seen
+            session = self._new_session(
+                message_id, chat_id, loop, anchor_id=anchor_id, session_key=session_key,
+                thread_id=thread_id, reply_in_thread=reply_in_thread,
+            )
             session.create_task = self._fire(self.pipeline.create(session), loop)
             metrics.increment("session.revived")
-            _logger.info("session revived: msg=%s chat=%s", message_id[:12], seen[0][:12])
+            _logger.info("session revived: msg=%s chat=%s", message_id[:12], chat_id[:12])
             return session
 
-    def _new_session(self, message_id: str, chat_id: str, loop: asyncio.AbstractEventLoop, *,
-                     anchor_id: str | None, session_key: str | None) -> Session:
-        session = Session(message_id, chat_id, loop, anchor_id=anchor_id, session_key=session_key)
+    def _new_session(
+        self, message_id: str, chat_id: str, loop: asyncio.AbstractEventLoop, *,
+        anchor_id: str | None, session_key: str | None, thread_id: str | None = None, reply_in_thread: bool = False,
+    ) -> Session:
+        session = Session(
+            message_id, chat_id, loop, anchor_id=anchor_id, session_key=session_key,
+            thread_id=thread_id, reply_in_thread=reply_in_thread,
+        )
         session.telemetry = TurnTelemetry()
         session.flusher = self.pipeline.new_flusher(session)
         session.guard = guard_for(session, lambda: self._on_terminated(session))
@@ -226,35 +243,14 @@ class Controller:
             self._fire(self._abandon(session), session.loop)
 
     async def _sweep_open_cards(self) -> None:
-        """Close cards a previous gateway (or a turn that lost its completion) left with the running look."""
-        with self._registry.lock:
-            live = {s.channel.card_id for s in self._sessions.values() if s.channel is not None}
-        for card in self.open_cards.orphans(live, min_age=_ORPHAN_MIN_AGE_SEC):
-            try:
-                client = await self._client_for(card.chat_id)
-                await asyncio.wait_for(self.pipeline.mark_interrupted(client, card.card_id), timeout=30)
-            except Exception as exc:
-                _logger.warning("closing interrupted card failed: card=%s error=%s", card.card_id[:12],
-                                type(exc).__name__)
-                self.open_cards.attempted(card, give_up_after=3)
-            else:
-                self.open_cards.remove(card.card_id)
-                _logger.info("interrupted card closed: card=%s chat=%s", card.card_id[:12], card.chat_id[:12])
+        await self._completion._sweep_open_cards()
 
     async def _abandon(self, session: Session) -> None:
-        try:
-            if session.has_card and not session.state.terminal:
-                await asyncio.wait_for(self.pipeline.finalize(session, Phase.STOPPED), timeout=30)
-        except Exception:
-            _logger.warning("abandoned card close failed: msg=%s", session.message_id[:12], exc_info=True)
-        finally:
-            self._drop(session)
-
-    # ------------------------------------------------------------------ turn start
+        await self._completion._abandon(session)
 
     def on_message_started(
         self, *, message_id: str | None, chat_id: str, anchor_id: str | None = None, session_key: str | None = None,
-        text: str = "",
+        text: str = "", thread_id: str | None = None, reply_in_thread: bool = False,
     ) -> None:
         if not self.enabled:
             return
@@ -270,11 +266,9 @@ class Controller:
             anchor_id = None
         retried = self._retry_anchor.pop(message_id, None)
         if retried is not None:
-            anchor_id = retried  # a retry click has no real message: the new card replies to the original
-        elif synthetic is None and text.strip() and chat_id:
-            self._prompts[message_id] = (chat_id, text)
-            while len(self._prompts) > _PROMPTS_MAX:
-                del self._prompts[next(iter(self._prompts))]
+            anchor_id = retried.message_id
+            thread_id = retried.thread_id or thread_id
+            reply_in_thread = retried.reply_in_thread or reply_in_thread
         with self._registry.lock:
             existing = self._sessions.get(message_id)
             if existing is not None:
@@ -294,7 +288,10 @@ class Controller:
         if self._watch is None and self._alert_chat():
             self._watch = self._fire(self._quota_watch(), loop)
         reply = anchor_id if anchor_id and anchor_id != message_id else None
-        session = self._new_session(message_id, chat_id, loop, anchor_id=reply, session_key=session_key)
+        session = self._new_session(
+            message_id, chat_id, loop, anchor_id=reply, session_key=session_key,
+            thread_id=thread_id, reply_in_thread=reply_in_thread,
+        )
         if notice is None and not message_id.startswith(("om_", "synthetic-")) and not reply:
             # Hermes names some generated turns by an internal identity (a delegation completion is
             # '["async_delegation","deleg_…",""]'): there is no Feishu message to reply to
@@ -311,6 +308,10 @@ class Controller:
             found = self._registry.summary_batch(chat_id, delegation_batch(text))
             if found is not None:
                 session.add_agents_snapshot(found[1], found[0])  # what the subagents did, above the summary
+        if retried is None and synthetic is None and text.strip() and chat_id:
+            self._prompts[message_id] = (session.reply_route, text)
+            while len(self._prompts) > _PROMPTS_MAX:
+                del self._prompts[next(iter(self._prompts))]
         session.create_task = self._fire(self.pipeline.create(session), loop)
         _logger.info("session created: msg=%s chat=%s", message_id[:12], chat_id[:12])
 
@@ -323,215 +324,68 @@ class Controller:
         self._wake(session)
         return True
 
-    # ------------------------------------------------------------------ subagents
-
     def on_subagent_event(
         self, *, message_id: str | None, event_type: str, tool_name: str = "", preview: str = "",
         details: dict[str, Any] | None = None,
     ) -> bool:
-        """A delegated child's progress, relayed through the parent turn's tool callback (worker threads)."""
-        if not self.enabled or not message_id or event_type not in SUBAGENT_EVENTS:
-            return False
-        session = self._sessions.get(message_id)
-        parked = False
-        if session is None or session.state.terminal:
-            session, parked = self._background.get(message_id), True
-        if session is None:
-            return False
-        session.touched = time.monotonic()
-        with session.lock:
-            changed = session.record_subagent(event_type, tool_name, preview, details or {})
-        if changed and parked:
-            urgent = event_type == "subagent.complete"
-            with contextlib.suppress(RuntimeError):  # loop closed during shutdown
-                session.loop.call_soon_threadsafe(self._schedule_refresh, session, urgent)
-        elif changed:
-            self._wake(session)
-        return True  # ours: Hermes' own subagent progress bubbles would duplicate the panel
+        return self._coordinator.on_subagent_event(
+            message_id=message_id, event_type=event_type, tool_name=tool_name, preview=preview, details=details,
+        )
 
     def _schedule_refresh(self, session: Session, urgent: bool) -> None:
-        """Loop thread: coalesce refreshes; a finished subagent refreshes almost at once."""
-        delay = 0.5 if urgent else _BACKGROUND_REFRESH_SEC
-        if session.background_refresh is not None:
-            if not urgent:
-                return
-            session.background_refresh.cancel()
-        session.background_refresh = session.loop.call_later(delay, self._start_refresh, session)
+        self._coordinator._schedule_refresh(session, urgent)
 
     def _start_refresh(self, session: Session) -> None:
-        session.background_refresh = None
-        session.loop.create_task(self._refresh(session))
+        self._coordinator._start_refresh(session)
 
     async def _refresh(self, session: Session) -> None:
-        try:
-            await asyncio.wait_for(self.pipeline.refresh_finished(session), timeout=30)
-        except Exception:
-            _logger.warning("background subagent refresh failed: msg=%s", session.message_id[:12], exc_info=True)
-        if not session.agents.running:
-            self._registry.unpark(session)
-            _logger.info("background subagents done: msg=%s", session.message_id[:12])
+        await self._coordinator._refresh(session)
 
     def synthetic_id_for(self, session_key: str | None) -> str | None:
         """Hooks of a Hermes-generated turn carry no message id; its session key names the card instead."""
         return self._synthetic.get(session_key) if session_key else None
 
-    def on_turn_folded(
-        self, *, message_id: str | None, new_message_id: str | None, anchor_id: str | None = None, text: str = "",
-        session_key: str | None = None,
-    ) -> bool:
-        """Hermes folded a message sent mid-turn into the running turn (steer, or interrupt-mode redirect).
-
-        A redirect re-anchors the turn: from here on its deltas, follow-up boundary and completion carry
-        the *new* message id. Without this alias every later update was refused as an unknown session, the
-        card froze and Hermes delivered the rest as plain text.
-        """
-        if not self.enabled:
-            return False
-        session = self._registry.bind_aliases(message_id, session_key, new_message_id, anchor_id)
-        if session is None:
-            return False
-        if text.strip():
-            with session.lock:
-                session.add_note(text.strip())
-            self._wake(session)
-        _logger.info("turn folded: msg=%s new=%s", session.message_id[:12], (new_message_id or "")[:12])
-        return True
-
-    # ------------------------------------------------------------------ background jobs and quota watch
+    on_turn_folded = turn_metadata.on_turn_folded
+    retry_prompt = turn_metadata.retry_prompt
 
     def stop_job(self, *, job_id: str, chat_id: str) -> bool:
-        """The card's ⏹ 停止任务: stop the job, then say what happened in the chat (Hermes never sees the
-        click). Jobs only the quota watch found carry their unit name in the id."""
-        job = self._jobs.get(job_id)
-        if job is None and job_id.startswith("unit:"):
-            job = jobs.Job(chat_id=chat_id, command="", unit=job_id[5:])
-        loop = self._get_loop()
-        if job is None or loop is None:
-            return False
-        self._fire(self._stop_job(job, chat_id), loop)
-        return True
+        return self._quota.stop_job(job_id=job_id, chat_id=chat_id)
 
     async def _stop_job(self, job: jobs.Job, chat_id: str) -> None:
-        try:
-            outcome = await jobs.stop(job)
-        except Exception as exc:
-            outcome = f"停止 {job.label} 失败 · {type(exc).__name__}"
-        _logger.info("background job stop: job=%s %s", job.id, outcome)
-        with contextlib.suppress(Exception):
-            client = await self._client_for(chat_id)
-            await client.send_text(chat_id, f"⏹ {outcome}")
+        await self._quota._stop_job(job, chat_id)
 
     def _alert_chat(self) -> str:
-        chats = self.details_config.account_chats or self.details_config.allowed_chats
-        return chats[0] if chats else ""
+        return self._quota._alert_chat()
 
     async def _quota_watch(self) -> None:
-        """Every ten minutes read each Go key's 5-hour window; a rise of ten points within half an hour
-        that Hermes' own requests do not explain gets an alert card with the running background jobs."""
-        while True:
-            try:
-                await self._check_quota()
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                _logger.debug("quota watch failed", exc_info=True)
-            await asyncio.sleep(_WATCH_EVERY_SEC)
+        await self._quota._quota_watch()
 
     async def _check_quota(self, now: float | None = None) -> None:
-        now = time.time() if now is None else now
-        for label, used in await asyncio.to_thread(self._rolling_usage):
-            seen = [(t, u) for t, u in self._usage_seen.get(label, []) if now - t <= _SPIKE_WINDOW_SEC]
-            seen.append((now, used))
-            self._usage_seen[label] = seen
-            low_t, low = min(seen, key=lambda item: item[1])
-            if used - low < _SPIKE_POINTS or now - self._alerted.get(label, 0.0) < _ALERT_GAP_SEC:
-                continue
-            self._alerted[label] = now
-            await self._send_spike_alert(label, low, used, low_t, now)
+        await self._quota._check_quota(now)
 
     def _rolling_usage(self) -> list[tuple[str, float]]:
-        """``(label, used %)`` of each configured Go key's 5-hour window, straight from Go's usage API."""
-        import json as _json
-        import os
-        import urllib.request
-
-        out = []
-        for row in self.details_config.account_settings().get("accounts") or []:
-            if not isinstance(row, dict) or row.get("provider") != "opencode-go" or not row.get("key_env"):
-                continue
-            key = os.environ.get(str(row["key_env"]), "")
-            if not key:
-                continue
-            request = urllib.request.Request(ENDPOINTS["opencode-go"],
-                                             headers={"Authorization": f"Bearer {key}", "Accept": "application/json"})
-            try:
-                with urllib.request.urlopen(request, timeout=15) as response:
-                    window = (_json.load(response).get("usage") or {}).get("rolling") or {}
-            except Exception:
-                continue
-            if isinstance(window.get("percent"), (int, float)):
-                out.append((str(row.get("label") or row["key_env"]), float(window["percent"])))
-        return out
+        return self._quota._rolling_usage()
 
     async def _send_spike_alert(self, label: str, low: float, used: float, since: float, now: float) -> None:
-        from ..card.render import job_elements
-        from ..details.ledger import UsageLedger
+        await self._quota._send_spike_alert(label, low, used, since, now)
 
-        report = await asyncio.to_thread(
-            UsageLedger(self.details_config.ledger_path()).report, start=since, end=now, group_by="provider",
-            timezone=self.details_config.zone,
+    async def on_outbound(
+        self, *, chat_id: str, content: str, reply_to: str | None = None, thread_id: str | None = None,
+        reply_in_thread: bool = False, metadata: dict[str, Any] | None = None,
+    ) -> str | None:
+        return await self._notices.on_outbound(
+            chat_id=chat_id, content=content, reply_to=reply_to, thread_id=thread_id,
+            reply_in_thread=reply_in_thread, metadata=metadata,
         )
-        go: dict[str, Any] = next((g for g in report.get("groups") or [] if g.get("key") == ["opencode-go"]), {})
-        minutes = max(1, round((now - since) / 60))
-        lines = [f"**⚠️ 额度突增 · {label}**",
-                 f"5 小时用量 {low:.0f}% → **{used:.0f}%** · {minutes} 分钟内 +{used - low:.0f}",
-                 f"同期 Hermes 自己只发了 {go.get('requests') or 0} 次 Go 请求"
-                 " · 多出来的多半是后台任务或别的程序在用这个 key"]
-        elements: list[dict[str, Any]] = [{"tag": "markdown", "content": "\n".join(lines), "text_size": "normal_v2"}]
-        running: list[tuple[str, str]] = []
-        for job in list(self._jobs.values()):
-            if not job.stopped and await jobs.alive(job):
-                running.append((job.id, job.describe()))
-        tracked = {job.unit for job in self._jobs.values() if job.unit}
-        running += [(f"unit:{unit}", f"{unit} · {desc[:80]}") for unit, desc in await jobs.running_units()
-                    if unit not in tracked]
-        for job_id, description in running[:6]:
-            elements.extend(job_elements(description, job_id))
-        if not running:
-            elements.append({"tag": "markdown", "content": "没有找到在跑的后台任务 · 请检查是否有别处在用这个 key",
-                             "text_size": "notation"})
-        card = {"schema": "2.0", "config": {"update_multi": True, "summary": {"content": f"额度突增 {label}"}},
-                "body": {"elements": elements}}
-        chat = self._alert_chat()
-        client = await self._client_for(chat)
-        await client.send_card(chat, card)
-        _logger.warning("quota spike alert: %s %.0f%% -> %.0f%% in %d min, jobs=%d", label, low, used, minutes,
-                        len(running))
 
-    def retry_prompt(self, *, turn: str, chat_id: str, click_id: str) -> str | None:
-        """The text to send again for a retry click on ``turn``'s card: ``None`` when the turn is unknown here
-        (Hermes' own /retry then), ``""`` for a repeat click inside the guard window (ignore it)."""
-        found = self._prompts.get(turn)
-        if found is None or found[0] != chat_id:
-            return None
-        now = time.monotonic()
-        if now - self._retried.get(turn, -_RETRY_GUARD_SEC) < _RETRY_GUARD_SEC:
-            return ""
-        self._retried[turn] = now
-        while len(self._retried) > _PROMPTS_MAX:
-            del self._retried[next(iter(self._retried))]
-        if click_id:
-            self._retry_anchor[click_id] = turn
-            while len(self._retry_anchor) > _PROMPTS_MAX:
-                del self._retry_anchor[next(iter(self._retry_anchor))]
-        metrics.increment("card.retry")
-        return found[1]
-
-    async def on_outbound(self, *, chat_id: str, content: str, reply_to: str | None = None) -> str | None:
-        return await self._notices.on_outbound(chat_id=chat_id, content=content, reply_to=reply_to)
-
-    def on_outbound_text(self, *, chat_id: str, content: str, reply_to: str | None = None) -> str | None:
-        return self._notices.on_outbound_text(chat_id=chat_id, content=content, reply_to=reply_to)
+    def on_outbound_text(
+        self, *, chat_id: str, content: str, reply_to: str | None = None, thread_id: str | None = None,
+        reply_in_thread: bool = False, metadata: dict[str, Any] | None = None,
+    ) -> str | None:
+        return self._notices.on_outbound_text(
+            chat_id=chat_id, content=content, reply_to=reply_to, thread_id=thread_id,
+            reply_in_thread=reply_in_thread, metadata=metadata,
+        )
 
     def on_outbound_edit(self, *, message_id: str, content: str) -> bool:
         return self._notices.on_outbound_edit(message_id=message_id, content=content)
@@ -539,198 +393,78 @@ class Controller:
     def on_outbound_delete(self, *, message_id: str) -> bool:
         return self._notices.on_outbound_delete(message_id=message_id)
 
-    # ------------------------------------------------------------------ content events
-
-    def on_thinking(self, *, message_id: str, text: str) -> bool:
-        if not self.enabled or not text or (session := self._live(message_id)) is None:
-            return False
-        parts = split_reasoning_text(text)
-        reasoning, answer = parts.get("reasoning_text"), parts.get("answer_text")
-        show = bool(reasoning) and self.source.show_reasoning
-        if not show and not answer:
-            return False
-        with session.lock:
-            if show:
-                session.add_thought(reasoning or "")
-            if answer:
-                session.add_answer(answer)
-        self._wake(session)
-        return True
-
-    def on_reasoning(self, *, message_id: str, text: str) -> bool:
-        if not self.enabled or not self.source.show_reasoning or (session := self._active(message_id)) is None:
-            return False
-        with session.lock:
-            session.add_thought(text)
-        self._wake(session)
-        return True
-
-    def on_answer(self, *, message_id: str, text: str) -> bool:
-        if not self.enabled or not text or (session := self._live(message_id)) is None:
-            return False
-        with session.lock:
-            session.raw_answer.append(text)  # MEDIA: directives are scanned from the raw deltas
-            answer = strip_reasoning_tags(text)
-            if not answer:
-                return False
-            session.add_answer(answer)
-        self._wake(session)
-        return True
+    on_thinking = turn_metadata.on_thinking
+    on_reasoning = turn_metadata.on_reasoning
+    on_answer = turn_metadata.on_answer
 
     def on_tool_update(
         self, *, message_id: str, tool_name: str, status: str, detail: str = "",
         result: Any = None, is_error: Any = None, command: str = "",
     ) -> bool:
-        if not self.enabled:
-            return False
-        session = self._live(message_id) if status in _STARTED else self._active(message_id)
-        if session is None:
-            return False
-        split = ""
-        job = jobs.detect(command, session.chat_id) if status in _STARTED and command else None
-        if job is not None:
-            self._jobs[job.id] = job
-            while len(self._jobs) > _JOBS_MAX:
-                del self._jobs[next(iter(self._jobs))]
-            _logger.info("background job started: msg=%s job=%s %s", session.message_id[:12], job.id, job.label)
-        with session.lock:
-            if status in _STARTED:
-                session.add_tool(session.tracker.start(tool_name, detail))
-                if job is not None:
-                    session.add_job(job.id, job.describe(), job.command)
-            else:
-                _, record = session.tracker.finish(tool_name, status, detail, result=result, is_error=is_error)
-                session.add_tool(record)
-                split = self._take_pending_split(session, tool_name)
-        if split:
-            self._split_blocking(session)
-        else:
-            self._wake(session)
-        return True
+        return self._coordinator.on_tool_update(
+            message_id=message_id, tool_name=tool_name, status=status, detail=detail, result=result,
+            is_error=is_error, command=command,
+        )
 
-    @staticmethod
-    def _take_pending_split(session: Session, tool_name: str) -> str:
-        pending = session.pending_split
-        if pending == "clarify" and tool_name.strip().lower() != "clarify":
-            _logger.warning("clarify split pending but tool %r did not match: msg=%s", tool_name,
-                            session.message_id[:12])
-            return ""
-        if pending:
-            session.pending_split = ""
-            if pending == "approval":
-                session.state = State.STREAMING
-        return pending
+    _take_pending_split = staticmethod(BackgroundCoordinator._take_pending_split)
 
     def _split_blocking(self, session: Session) -> None:
-        """Move the rest of the turn to a fresh card before Hermes continues, bounded by a timeout."""
-        if session.loop.is_closed():
-            return
-        try:
-            running = asyncio.get_running_loop()
-        except RuntimeError:
-            running = None
-        coro = self._split(session)
-        if running is session.loop:  # called on the loop itself: blocking would deadlock
-            session.loop.create_task(coro)
-            return
-        future = self._fire(coro, session.loop)
-        if future is None:
-            return
-        try:
-            future.result(timeout=_PROMPT_SPLIT_WAIT_SEC)
-        except Exception:
-            _logger.warning("prompt split failed or timed out: msg=%s", session.message_id[:12], exc_info=True)
-            future.cancel()
+        self._coordinator._split_blocking(session)
 
     async def _split(self, session: Session) -> None:
-        await self._wait_creation(session)
-        if session.has_card and session.state is not State.FAILED:
-            await self.pipeline.handoff_for_prompt(session)
-
-    # ------------------------------------------------------------------ interruptions
+        await self._coordinator._split(session)
 
     def on_aborted(self, *, message_id: str) -> None:
-        if not self.enabled or (session := self._active(message_id)) is None:
-            return
-        self._finish_later(session, Phase.STOPPED)
+        self._completion.on_aborted(message_id=message_id)
 
     async def on_session_aborted(self, *, session_key: str) -> bool:
-        if not self.enabled or not session_key:
-            return False
-        with self._registry.lock:
-            session = self._by_key.pop(session_key, None)
-        if session is None or session.state.terminal:
-            return False
-        session.stopping = True  # Hermes' "⚡ stopped" ack would only repeat the card's own 已停止
-        return await self._finish_after_creation(session, Phase.STOPPED)
+        return await self._completion.on_session_aborted(session_key=session_key)
+
+    def on_loop_stopped(self, *, session_key: str | None = None, reason: str = "") -> None:
+        self._completion.on_loop_stopped(session_key=session_key, reason=reason)
 
     def on_interrupted(
         self, *, old_message_id: str, new_message_id: str, chat_id: str, anchor_id: str | None = None,
-        session_key: str | None = None,
+        session_key: str | None = None, thread_id: str | None = None, reply_in_thread: bool = False,
     ) -> None:
         if not self.enabled:
             return
         old = self._active(old_message_id)
         session_key = session_key or (old.session_key if old is not None else None)
         if old is not None:
+            if old.chat_id == chat_id and not thread_id:
+                thread_id = old.reply_route.thread_id
+                reply_in_thread = reply_in_thread or old.reply_in_thread
             self._finish_later(old, Phase.STOPPED)
         existing = self._sessions.get(new_message_id)
         if existing is None or existing.state.terminal:
             loop = self._get_loop()
             if loop is not None:
                 reply = anchor_id if anchor_id and anchor_id != new_message_id else None
-                session = self._new_session(new_message_id, chat_id, loop, anchor_id=reply, session_key=session_key)
+                session = self._new_session(
+                    new_message_id, chat_id, loop, anchor_id=reply, session_key=session_key,
+                    thread_id=thread_id, reply_in_thread=reply_in_thread,
+                )
                 session.create_task = self._fire(self.pipeline.create(session), loop)
         self._registry.redirect(old_message_id, new_message_id)
 
     def on_approval_enter(self, *, message_id: str) -> None:
-        if not self.enabled or (session := self._active(message_id)) is None:
-            return
-        session.pending_split = "approval"
-        if session.state is State.STREAMING:
-            session.state = State.PAUSED
+        self._coordinator.on_approval_enter(message_id=message_id)
+
+    def on_approval_settled(self, *, message_id: str | None = None, session_key: str | None = None) -> None:
+        self._coordinator.on_approval_settled(message_id=message_id, session_key=session_key)
 
     def on_clarify_enter(self, *, message_id: str, chat_id: str | None = None, session_key: str | None = None) -> None:
-        if not self.enabled or (session := self._active(message_id)) is None or session.state is not State.STREAMING:
-            return
-        session.state = State.PAUSED
+        self._coordinator.on_clarify_enter(message_id=message_id, chat_id=chat_id, session_key=session_key)
 
     def on_clarify_exit(self, *, message_id: str, chat_id: str | None = None, session_key: str | None = None) -> None:
-        if not self.enabled:
-            return
-        session = self._sessions.get(message_id)
-        if session is None or session.state is not State.PAUSED:
-            return  # already taken over by an interrupt
-        session.pending_split = "clarify"
-        session.state = State.STREAMING  # let the clarify tool's completion reach the card
-
-    # ------------------------------------------------------------------ completion
+        self._coordinator.on_clarify_exit(message_id=message_id, chat_id=chat_id, session_key=session_key)
 
     def _close_late_card(self, session: Session) -> None:
-        """Creation finished after the turn gave up on it (the answer went out as text): close the card."""
-        if session.has_card:
-            self._fire(self.pipeline.finalize(session, Phase.STOPPED), session.loop)
+        self._completion._close_late_card(session)
 
-    async def _wait_creation(self, session: Session) -> bool:
-        task = session.create_task
-        if task is None:
-            return True
-        try:
-            future = task if isinstance(task, asyncio.Future) else asyncio.wrap_future(task)
-            # shielded: cancelling mid reply_card would leave a visible card nobody finalizes
-            await asyncio.wait_for(asyncio.shield(future), timeout=_CARD_CREATION_WAIT_SEC)
-            return True
-        except TimeoutError:
-            _logger.warning("card creation timed out: msg=%s", session.message_id[:12])
-            session.mark_failed()
-            future.add_done_callback(lambda _f: self._close_late_card(session))
-            return False
-        except asyncio.CancelledError:
-            session.mark_failed()
-            return False
-        except Exception:
-            _logger.debug("card creation task failed", exc_info=True)
-            return False
+    async def _wait_creation(self, session: Session, *, close_on_timeout: bool = True) -> bool:
+        return await self._completion._wait_creation(session, close_on_timeout=close_on_timeout)
 
     def _need_text_fallback(self, session: Session, *extra_ids: str) -> None:
         metrics.increment("card.text_fallback")
@@ -743,175 +477,36 @@ class Controller:
     def consume_synthetic_fallback(self, session_key: str) -> bool:
         return self._registry.consume_synthetic_fallback(session_key)
 
-    def _footer_for(self, session: Session, model: str, context: dict[str, Any] | None) -> Footer:
-        """Telemetry wins; Hermes' result payload only fills what telemetry never saw."""
-        footer = session.telemetry.footer() if session.telemetry is not None else Footer()
-        used = footer.context_used
-        cap = footer.context_max
-        if context:
-            used = used if used is not None else _int(context.get("used_tokens"))
-            cap = cap or _int(context.get("max_tokens"))
-        return Footer(
-            model=footer.model or model, context_used=used, context_max=cap, cache_hit=footer.cache_hit,
-            cache_hit_is_floor=footer.cache_hit_is_floor, partial=footer.partial,
-            route=self._route_with_keys(footer.route, session), reasoning=footer.reasoning,
-            memories=session.memories,
-        )
-
-    def _line_states(self) -> list[tuple[str, Bench | None]]:
-        """Every subscription key in serving order (the Go pool, then the fallback's), with its cooldown."""
-        rows = [r for r in self.details_config.account_settings().get("accounts") or [] if isinstance(r, dict)]
-        return [*pool_status(self.home, "opencode-go", rows), *pool_status(self.home, "opendesign", rows)]
-
-    def _when(self, until: float) -> str:
-        moment = datetime.fromtimestamp(until, ZoneInfo(self.details_config.zone))
-        return moment.strftime("%H:%M" if until - time.time() < 86400 else "%m-%d %H:%M")
-
-    def _failure_summary(self, session: Session) -> str:
-        """``暂时没有可用线路 · Go 221 被限流 · Go a22 额度用完 10-20 14:26 恢复`` when every key is cooling
-        down; otherwise what kind of error ended the turn."""
-        lines = self._line_states()
-        benched = [(label, info) for label, info in lines if info is not None]
-        parts = []
-        for label, (until, quota) in benched:
-            state = "额度用完" if quota else "被限流"
-            parts.append(f"{label} {state}" + (f" {self._when(until)} 恢复" if until is not None else ""))
-        if lines and len(benched) == len(lines):
-            return " · ".join(["暂时没有可用线路", *parts])
-        data = session.telemetry.snapshot() if session.telemetry is not None else {}
-        kind = error_kind(str((data or {}).get("last_error_type") or ""))
-        return " · ".join(["本轮出错", *([kind] if kind else []), *parts])
-
-    def _note_route_switch(self, session: Session) -> None:
-        """A request went to another subscription than the one before: say so in the timeline, with when the
-        exhausted key comes back (worker thread; reads the pool state Hermes persisted for the rotation)."""
-        route = self._route_with_keys(session.telemetry.footer().route, session)
-        tail = route.split(" → ")[-1] if route else ""
-        if not tail or tail == session.route_tail:
-            return
-        old, session.route_tail = session.route_tail, tail
-        if not old:
-            return
-        rows = [r for r in self.details_config.account_settings().get("accounts") or [] if isinstance(r, dict)]
-        info = next((i for p in _POOLED if (i := bench_info(self.home, p, old, rows)) is not None), None)
-        why = ""
-        if info is not None:
-            until, quota = info
-            why = f" · {old} {'额度用完' if quota else '被限流'}"
-            if until is not None:
-                moment = datetime.fromtimestamp(until, ZoneInfo(self.details_config.zone))
-                why += f" · {moment.strftime('%H:%M' if until - time.time() < 86400 else '%m-%d %H:%M')} 恢复"
-        with session.lock:
-            session.add_note(f"{old} → {tail}{why}", label="🔀 换线路")
-        _logger.info("route switched: msg=%s %s -> %s", session.message_id[:12], old, tail)
-
-    def _route_with_keys(self, route: str, session: Session) -> str:
-        """Name the subscription key behind a pooled provider ("Go" → "Go a22 → Go 221")."""
-        if not route:
-            return route
-        since = session.telemetry.created_at if session.telemetry is not None else time.time()
-        rows = [r for r in self.details_config.account_settings().get("accounts") or [] if isinstance(r, dict)]
-        parts = route.split(" → ")
-        for provider, short in _POOLED.items():
-            if short in parts:
-                keys = pool_route(self.home, provider, since, rows)
-                if keys:
-                    i = len(parts) - 1 - parts[::-1].index(short)  # the newest use of the provider
-                    parts[i:i + 1] = keys
-        return " → ".join(parts)[:60]
+    _footer_for = turn_metadata._footer_for
+    _line_states = turn_metadata._line_states
+    _when = turn_metadata._when
+    _failure_summary = turn_metadata._failure_summary
+    _note_route_switch = turn_metadata._note_route_switch
+    _route_with_keys = turn_metadata._route_with_keys
 
     async def on_completed_wait(
         self, *, message_id: str | None, answer: str = "", is_error: bool = False,
         duration: float = 0.0, model: str = "",
         tokens: dict[str, Any] | None = None, context: dict[str, Any] | None = None, deliver_all_media: bool = False,
+        partial: bool = False, answer_kept: bool = False, completed: bool = True,
     ) -> bool:
-        """Finish the card and report whether it was delivered (the gateway then skips its own send)."""
-        if not self.enabled or not isinstance(message_id, str) or not message_id:
-            return False
-        session, superseded = self._registry.take_completion_session(message_id)
-        if superseded is not None:
-            self._notices.flush_reviews(superseded, False, only_unclosed=True)
-        if session is None:
-            _logger.info("completion for unknown session: msg=%s", message_id[:12])
-            return False
-        _logger.info("completion: msg=%s has_card=%s state=%s error=%s", session.message_id[:12], session.has_card,
-                     session.state.value, is_error)
-        creation_ready = await self._wait_creation(session)
-        if not creation_ready or not session.has_card or session.ledger_unavailable:
-            if session.ledger_unavailable:
-                await self.pipeline.notify_ledger_unavailable(session)
-            elif not session.has_card:
-                self._need_text_fallback(session, message_id)
-            self._notices.flush_reviews(session, False)
-            self._drop(session)
-            return session.ledger_unavailable  # suppress replay when the ledger cannot confirm delivery
-        # A FAILED session (writes kept failing mid-turn) still owns a visible card: one terminal update
-        # usually lands and carries the whole answer; only if it does not does Hermes send text.
-
-        if is_error:
-            # a one-line Chinese reason on top, Hermes' long (English) error text folded underneath
-            with session.lock:
-                session.add_error(self._failure_summary(session), strip_reasoning_tags(answer or ""))
-        elif answer and not session.answers:
-            final = strip_reasoning_tags(answer)
-            if final:
-                session.add_answer(final)
-        session.elapsed_s = duration if duration > 0 else None
-        session.final_footer = self._footer_for(session, model, context)
-        with contextlib.suppress(Exception):  # the file list is a courtesy; never block the card on it
-            paths = dict.fromkeys([*extract_media_paths(session.raw_text()), *extract_media_paths(answer or "")])
-            session.outputs = tuple(Path(p).name for p in paths)
-        phase = Phase.FAILED if is_error else Phase.DONE
-        sent = await self._finish(session, phase)
-        if sent:
-            await self._deliver_media(session, answer, gateway_delivers=not (deliver_all_media or is_error))
-        return sent
+        return await self._completion.on_completed_wait(
+            message_id=message_id, answer=answer, is_error=is_error, duration=duration, model=model, tokens=tokens,
+            context=context, deliver_all_media=deliver_all_media, partial=partial, answer_kept=answer_kept,
+            completed=completed,
+        )
 
     async def _finish(self, session: Session, phase: Phase) -> bool:
-        delivered = False
-        try:
-            self._notices.close_reviews(session, embed=True)
-            provider = _provider(session)
-            await self.collector.finish(session.chat_id, provider)
-            session.sections = self.collector.sections(
-                session.telemetry.snapshot, chat_id=session.chat_id, provider=provider, terminal=True,
-            ) if session.telemetry is not None else ()
-            delivered = await self.pipeline.finalize(session, phase)
-            return delivered
-        finally:
-            self._notices.flush_reviews(session, delivered)
-            self._drop(session)
-            if delivered and session.agents.running:
-                self._registry.park(session)
+        return await self._completion._finish(session, phase)
 
     def _finish_later(self, session: Session, phase: Phase) -> None:
-        if session.flusher is not None:
-            session.flusher.mark_completed()
-        self._fire(self._finish_after_creation(session, phase), session.loop)
+        self._completion._finish_later(session, phase)
 
     async def _finish_after_creation(self, session: Session, phase: Phase) -> bool:
-        session.state = State.ABORTED if phase is Phase.STOPPED else session.state
-        if not await self._wait_creation(session) or not session.has_card:
-            self._notices.flush_reviews(session, False)
-            self._drop(session)
-            return False
-        session.final_footer = self._footer_for(session, "", None)
-        return await self._finish(session, phase)
+        return await self._completion._finish_after_creation(session, phase)
 
     async def _deliver_media(self, session: Session, answer: str, *, gateway_delivers: bool) -> int:
-        """Send ``MEDIA:`` attachments the gateway cannot see (best effort, never affects the card)."""
-        try:
-            paths = media_paths_to_deliver(
-                streamed=session.raw_text(), gateway_text=answer, gateway_delivers=gateway_delivers,
-            )
-            if not paths:
-                return 0
-            return await deliver_media_files(await self._client_for(session.chat_id), session.chat_id, paths)
-        except Exception:
-            _logger.warning("media delivery failed: msg=%s", session.message_id[:12], exc_info=True)
-            return 0
-
-    # ------------------------------------------------------------------ background review
+        return await self._completion._deliver_media(session, answer, gateway_delivers=gateway_delivers)
 
     def defer_background_review(self, *, message_id: str, text: str, sender: Callable[[str], Any]) -> bool:
         return self._notices.defer_background_review(message_id=message_id, text=text, sender=sender)
@@ -951,29 +546,21 @@ class Controller:
     def on_cron_deliver(
         self, *, chat_id: str, content: str, loop: asyncio.AbstractEventLoop | None, task_name: str = "",
         run_time: str = "", job_id: str = "", media_files: object = None, execution_id: str = "",
+        force_document: bool = False,
     ) -> dict[str, object] | bool:
         return self._notices.on_cron_deliver(
             chat_id=chat_id, content=content, loop=loop, task_name=task_name, run_time=run_time,
-            job_id=job_id, media_files=media_files, execution_id=execution_id,
+            job_id=job_id, media_files=media_files, execution_id=execution_id, force_document=force_document,
         )
 
     async def on_background_deliver(
         self, *, chat_id: str, preview: str, content: str, reply_to_message_id: str | None = None,
+        thread_id: str | None = None, reply_in_thread: bool = False, metadata: dict[str, Any] | None = None,
     ) -> bool:
         return await self._notices.on_background_deliver(
             chat_id=chat_id, preview=preview, content=content, reply_to_message_id=reply_to_message_id,
+            thread_id=thread_id, reply_in_thread=reply_in_thread, metadata=metadata,
         )
-
-
-def _int(value: Any) -> int | None:
-    return value if type(value) is int and value >= 0 else None
-
-
-def _provider(session: Session) -> str:
-    if session.telemetry is None:
-        return ""
-    value = session.telemetry.snapshot().get("provider")
-    return value if isinstance(value, str) else ""
 
 
 _controllers: dict[str, Controller] = {}

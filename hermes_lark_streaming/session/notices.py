@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 from ..card.static import render_background, render_recovered
 from ..metrics import metrics
 from ..transport import DeliveryLedgerError, FeishuAPIError, classify_delivery_failure
+from ..transport.reply_route import ReplyRoute, normalize_reply_route
 from .state import Entry, Session, State
 from .static import CronDeliveryOutcomeUnknown
 
@@ -42,18 +43,31 @@ _RECOVERED_REASONS = (
 )
 
 
+def _notice_route(
+    chat_id: str, reply_to: str | None, thread_id: str | None, reply_in_thread: bool, metadata: dict[str, Any] | None,
+) -> ReplyRoute:
+    metadata = metadata or {}
+    return normalize_reply_route(
+        chat_id, reply_to=reply_to, thread_id=thread_id or metadata.get("thread_id"),
+        reply_in_thread=reply_in_thread or metadata.get("reply_in_thread") is True,
+    )
+
+
 class NoticeRouter:
     def __init__(self, controller: Controller) -> None:
         self._ctrl = controller
         # ids handed back to Hermes for notices folded into a card -> (session, timeline entry or None)
         self._notice_ids: dict[str, tuple[Session, Entry | None]] = {}
 
-    def _running_in(self, chat_id: str) -> Session | None:
+    def _running_in(self, chat_id: str, thread_id: str | None = None) -> Session | None:
         """The one card running in a chat, if it may take a notice: not waiting on an approval or a clarify
         answer (those prompts must stay separate messages), not handed back to native delivery."""
         registry = self._ctrl._registry
         with registry.lock:
-            running = {s for s in registry.sessions.values() if s.chat_id == chat_id and not s.state.terminal}
+            running = {
+                s for s in registry.sessions.values()
+                if s.chat_id == chat_id and not s.state.terminal and s.reply_route.thread_id == (thread_id or None)
+            }
             if len(running) != 1:
                 return None  # the notice could belong to any of several people in the chat
             session = running.pop()
@@ -63,16 +77,29 @@ class NoticeRouter:
             return None
         return session
 
-    async def on_outbound(self, *, chat_id: str, content: str, reply_to: str | None = None) -> str | None:
+    async def on_outbound(
+        self, *, chat_id: str, content: str, reply_to: str | None = None, thread_id: str | None = None,
+        reply_in_thread: bool = False, metadata: dict[str, Any] | None = None,
+    ) -> str | None:
         """Every plain message Hermes sends to a Feishu chat: a recovered reply becomes a card, a short notice
         a line in the running card; ``None`` lets the adapter send it itself."""
         if isinstance(content, str) and content.startswith(_RECOVERED):
-            return await self._recovered_card(chat_id, content)
-        return self.on_outbound_text(chat_id=chat_id, content=content, reply_to=reply_to)
+            return await self._recovered_card(
+                chat_id, content, reply_to=reply_to, thread_id=thread_id,
+                reply_in_thread=reply_in_thread, metadata=metadata,
+            )
+        return self.on_outbound_text(
+            chat_id=chat_id, content=content, reply_to=reply_to, thread_id=thread_id,
+            reply_in_thread=reply_in_thread, metadata=metadata,
+        )
 
-    async def _recovered_card(self, chat_id: str, content: str) -> str | None:
+    async def _recovered_card(
+        self, chat_id: str, content: str, *, reply_to: str | None = None, thread_id: str | None = None,
+        reply_in_thread: bool = False, metadata: dict[str, Any] | None = None,
+    ) -> str | None:
         try:
-            if not self._ctrl.enabled:
+            route = _notice_route(chat_id, reply_to, thread_id, reply_in_thread, metadata)
+            if not self._ctrl.enabled or (route.thread_id and route.message_id is None):
                 return None
             head, _, body = content.partition("\n\n")
             reason = next((zh for key, zh in _RECOVERED_REASONS if key in head), "补发 · 可能与上面重复")
@@ -82,7 +109,10 @@ class NoticeRouter:
             _logger.warning("recovered card preparation failed: chat=%s", chat_id[:12], exc_info=True)
             return None
         try:
-            message_id = await client.send_card(chat_id, card)
+            if route.reply_in_thread:
+                message_id = await client.send_card(chat_id, card, reply_to=route.message_id, reply_in_thread=True)
+            else:
+                message_id = await client.send_card(chat_id, card, reply_to=route.message_id)
             if not message_id:
                 raise RuntimeError("recovered reply card returned no message_id")
         except Exception as exc:
@@ -94,7 +124,10 @@ class NoticeRouter:
         metrics.increment("notice.recovered_card")
         return message_id
 
-    def on_outbound_text(self, *, chat_id: str, content: str, reply_to: str | None = None) -> str | None:
+    def on_outbound_text(
+        self, *, chat_id: str, content: str, reply_to: str | None = None, thread_id: str | None = None,
+        reply_in_thread: bool = False, metadata: dict[str, Any] | None = None,
+    ) -> str | None:
         """Hermes is about to post a plain message into a chat whose card is running (a busy ack, the
         memory-recall line, a process receipt, a credits notice). Keep it in the card as a grey line and
         hand back an id for later edits; ``None`` lets the message go out as usual."""
@@ -103,11 +136,12 @@ class NoticeRouter:
         text = content.strip()
         if not text or len(text) > _NOTICE_MAX_CHARS or text.count("\n") >= _NOTICE_MAX_LINES:
             return None
-        session = self._running_in(chat_id)
+        route = _notice_route(chat_id, reply_to, thread_id, reply_in_thread, metadata)
+        session = self._running_in(chat_id, route.thread_id)
         if session is None:
             return None
         note_id = f"lark-notice-{uuid.uuid4().hex[:16]}"
-        if self._redundant_ack(session, text, reply_to):
+        if self._redundant_ack(session, text, route.message_id):
             metrics.increment("notice.ack_dropped")
             self._remember_notice(note_id, session, None)
             return note_id  # the "💬 你补充" line already says it
@@ -228,8 +262,9 @@ class NoticeRouter:
     def on_cron_deliver(
         self, *, chat_id: str, content: str, loop: asyncio.AbstractEventLoop | None, task_name: str = "",
         run_time: str = "", job_id: str = "", media_files: object = None, execution_id: str = "",
+        force_document: bool = False,
     ) -> dict[str, object] | bool:
-        if not self._ctrl.enabled or not content or not chat_id:
+        if (force_document and media_files) or not self._ctrl.enabled or not content or not chat_id:
             return False
         coro = self._ctrl.static.cron(
             chat_id, content, task_name=task_name, run_time=run_time, job_id=job_id,
@@ -262,9 +297,13 @@ class NoticeRouter:
 
     async def on_background_deliver(
         self, *, chat_id: str, preview: str, content: str, reply_to_message_id: str | None = None,
+        thread_id: str | None = None, reply_in_thread: bool = False, metadata: dict[str, Any] | None = None,
     ) -> bool:
         try:
             if not content or not chat_id or not self._ctrl.enabled:
+                return False
+            route = _notice_route(chat_id, reply_to_message_id, thread_id, reply_in_thread, metadata)
+            if route.thread_id and route.message_id is None:
                 return False
             text_size = self._ctrl.source.settings().text_size
             client = await self._ctrl._client_for(chat_id)
@@ -273,7 +312,10 @@ class NoticeRouter:
             _logger.warning("background card preparation failed: chat=%s", chat_id[:12], exc_info=True)
             return False
         try:
-            await client.send_card(chat_id, card, reply_to=reply_to_message_id)
+            if route.reply_in_thread:
+                await client.send_card(chat_id, card, reply_to=route.message_id, reply_in_thread=True)
+            else:
+                await client.send_card(chat_id, card, reply_to=route.message_id)
             return True
         except Exception as exc:
             if classify_delivery_failure(exc).value == "unknown":

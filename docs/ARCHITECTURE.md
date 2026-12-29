@@ -25,7 +25,9 @@ config ◀── 所有层只读
 
 ## 会话与投递
 
-- `session/controller.py` 保留 `Controller` 的公开入口，协调创建、收尾、打断和跨线程调度。
+- `session/controller.py` 保留 `Controller` 的公开入口，协调创建、收尾、打断和跨线程调度，并将额度巡检（`quota_watch.py`）、回合元数据（`turn_metadata.py`）、收尾与媒体补投（`completion.py`）以及后台子代理/分卡协调（`background.py`）拆分为独立组合模块。
+- `card/render.py` 保留对外渲染入口与最终卡片组装，底层纯函数按职责拆分为 `primitives.py`、`timeline.py`、`footer.py` 与 `detail_panel.py`（全程零 I/O，输出与原时间线卡片逐字一致）。
+- `transport/reply_route.py` 统一隔离消息锚点（`om_`）与话题 ID（`omt_`），确保话题回复携带 `reply_in_thread=True` 且禁止无条件降级到群主聊天。
 - `session/registry.py` 的 `SessionRegistry` 管理消息与会话索引、折叠别名、打断重定向、近期会话、后台子代理跟踪和超时清理。控制器与注册表共享索引和锁。
 - 文本回退按轮次登记原消息、回复锚点和所有折叠别名。消费任一 ID 时，只清理仍指向同一组的键。没有外部消息 ID 的 synthetic 轮次另用会话键查找回退组，清除运行中映射后仍能消费一次。
 - `session/notices.py` 的 `NoticeRouter` 处理平台提示的折入、编辑和删除，缓冲后台 review 并在收尾时决定是否交还原发送方。后台任务和 Cron 的独立投递交给 `StaticDelivery`。

@@ -54,7 +54,10 @@ INJECTIONS: tuple[Injection, ...] = (
     Injection(
         "START",
         GATEWAY_TURN,
-        (FuncBody("_handle_message_with_agent"),),
+        (
+            Before("history, message_text = prepared.history, prepared.message_text"),
+            FuncBody("_handle_message_with_agent"),
+        ),
         snippets.start,
         ("on_message_started",),
     ),
@@ -129,14 +132,14 @@ INJECTIONS: tuple[Injection, ...] = (
     Injection(
         "FOLLOWUP_COMPLETE",
         GATEWAY_TURN,
-        (Before('if not result.get("interrupted"):'),),
+        (Before("if first_response:"), Before('if not result.get("interrupted"):')),
         snippets.followup_complete,
         ("on_queued_followup_boundary",),
     ),
     Injection(
         "INTERRUPT",
         GATEWAY_TURN,
-        (Before("# Restart the typing indicator;"),),
+        (Before("followup_result = await self._run_agent("), Before("# Restart the typing indicator;")),
         snippets.interrupt,
         ("on_message_interrupted", "on_message_aborted", "on_message_started"),
     ),

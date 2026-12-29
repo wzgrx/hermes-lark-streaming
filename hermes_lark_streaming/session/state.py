@@ -16,6 +16,7 @@ from ..transport.flush import Flusher
 from ..transport.guard import UnavailableGuard
 from ..transport.images import ImageResolver
 from ..transport.ledger import DeliveryStatus
+from ..transport.reply_route import ReplyRoute, is_thread_id, normalize_reply_route
 from .agents import AgentBook
 from .tools import ToolTracker
 
@@ -70,6 +71,7 @@ class Session:
     agents: AgentBook = field(default_factory=AgentBook)  # delegated subagents, one timeline panel per batch
     background_refresh: Any = None  # TimerHandle of a pending refresh while background subagents still run
     final_phase: Phase | None = None  # set once the terminal card landed
+    finalizing: bool = False  # claimed under the registry lock
     parked_at: float = 0.0  # monotonic; when a finished card started tracking background subagents
     card_index: int = 1  # which card of the turn is live (handoffs when the element budget runs out)
     todos: tuple[TodoItem, ...] = ()  # the agent's task list (Hermes' todo tool), latest revision
@@ -114,6 +116,7 @@ class Session:
     stream_failures: int = 0
     rollover_retry_after: float = 0.0
     handoff_in_progress: bool = False
+    handoff_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     recovery_attempts: int = 0
     resync_needed: bool = False  # a write's outcome is unknown; rebuild the card before the next diff
 
@@ -135,6 +138,8 @@ class Session:
     reviews_closed: bool = False
     reviews_lock: threading.Lock = field(default_factory=threading.Lock)
     lock: threading.RLock = field(default_factory=threading.RLock)
+    thread_id: str | None = None
+    reply_in_thread: bool = False
 
     @property
     def has_card(self) -> bool:
@@ -172,10 +177,38 @@ class Session:
         self.last_was_answer = True
         self._entry(BlockKind.ANSWER).text += text
 
+    def reconcile_final_answer(self, text: str) -> bool:
+        """Apply the final text to the trailing answer, preserving earlier segments."""
+        if not text:
+            return False
+        if self.answers and self.timeline and self.timeline[-1].kind is BlockKind.ANSWER:
+            if self.answers[-1] != text:
+                self.answers[-1] = text
+                self.timeline[-1].text = text
+        else:
+            self.add_answer(text)
+        return True
+
+    @property
+    def reply_route(self) -> ReplyRoute:
+        target = self.anchor_id or self.message_id
+        thread_id = self.thread_id
+        if is_thread_id(self.anchor_id):
+            thread_id = thread_id or self.anchor_id
+            target = self.message_id
+        elif is_thread_id(self.message_id):
+            thread_id = thread_id or self.message_id
+        return normalize_reply_route(
+            self.chat_id,
+            reply_to=None if self.synthetic else target,
+            thread_id=thread_id,
+            reply_in_thread=self.reply_in_thread,
+        )
+
     @property
     def reply_target(self) -> str | None:
         """The message the card replies to; a synthetic turn has none and posts into the chat."""
-        return None if self.synthetic else (self.anchor_id or self.message_id)
+        return self.reply_route.message_id
 
     def add_note(self, text: str, label: str = "") -> None:
         """A note in the timeline: a user message folded into the running turn, or (with ``label``) why a

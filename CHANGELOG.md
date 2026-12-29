@@ -1,6 +1,14 @@
 # 更新记录
 
 
+## 1.17.0 - 2026-12-29
+
+- 适配 Hermes `a892beb8c6cd` 新拆分轮次架构与官方 Feishu `2.2.1` 插件，23 处注入点双基线校验通过。
+- 修复流式前缀吞掉最终纠偏答案（新增 `Session.reconcile_final_answer()` 保留工具调用前段落，仅校正末尾答案）、`answer_kept`/`partial`/`completed=False` 误标已完成、明确终态更新失败未登记文本回退（保持 `UNKNOWN` 禁止重放）。
+- 修复 `START`/`INTERRUPT`/`FOLLOWUP_COMPLETE` 锚点时序：建卡延至 `run_preagent_setup` 与 `hook_ctx` 校验通过之后；排队续轮在最终 `superseded` / 轮转校验通过后建卡；静默（`_intentional_silence`）与静音通知提前中止卡片不漏发；保留上游 `_publish_execution`、链式 `reasoning_callback`、Cron `reached` 计数与 `force_document` 文档模式退回原生，并接入原生 `agent_loop_stopped` 与 `post_approval_response` 幂等补偿。
+- 补齐飞书话题（`omt_`）隔离路由（`transport/reply_route.py`）：严禁将 `omt_` 作为 `.message_id()` 回复目标、话题回复统一携带 `reply_in_thread=True`、禁止话题失败降级到群主聊天、跨话题通知不再误折入他卡，并贯穿分卡/重试/复活/后台任务/补发/附件链路。
+- 拆薄两大单体文件（零行为变更、保留原时间线卡片样式与全部对外导出）：`session/controller.py`（1075→576 行，拆出 `quota_watch.py`、`turn_metadata.py`、`completion.py`、`background.py`）与 `card/render.py`（874→368 行，拆出 `primitives.py`、`timeline.py`、`footer.py`、`detail_panel.py`）。
+
 ## 1.15.4 - 2026-11-29
 
 - 适配新版 Hermes 将飞书平台移至官方 `feishu` 插件的布局；3 个收发钩子仍安装在实际适配器，不把旧代码复制回核心。

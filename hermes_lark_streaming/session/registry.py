@@ -12,6 +12,7 @@ from .state import Session, State
 _logger = logging.getLogger("hermes_lark_streaming")
 _RECENT_SEC = 1800.0  # how long a finished turn's ids still identify their chat (see ``_revive``)
 _RECENT_MAX = 256
+_RecentRoute = tuple[str, str | None, str | None, str | None, bool]
 
 
 def _ids(session: Session) -> set[str]:
@@ -27,7 +28,7 @@ class SessionRegistry:
         self.interrupts: dict[str, str] = {}
         self.parked: dict[str, Session] = {}
         self.synthetic: dict[str, str] = {}  # session key -> running message-less turn
-        self._recent: dict[str, tuple[str, str | None, float]] = {}
+        self._recent: dict[str, tuple[_RecentRoute, float]] = {}
         self._batches: dict[str, AgentBook] = {}  # recent background batches, for their summary turn's card
         self._last_batch: dict[str, tuple[str, AgentBook, float]] = {}  # chat -> newest background batch
 
@@ -104,22 +105,28 @@ class SessionRegistry:
             return True
 
     def take_recent(self, message_id: str) -> tuple[str, str | None] | None:
+        route = self.take_recent_route(message_id)
+        return route[:2] if route else None
+
+    def take_recent_route(self, message_id: str) -> _RecentRoute | None:
         """Claim a finished id for a queued follow-up under the registry lock."""
         with self.lock:
             existing = self.sessions.get(message_id)
             if existing is not None and not existing.state.terminal:
                 return None  # alive but skipping hooks (guard)
             seen = self._recent.pop(message_id, None)
-            if seen is None or time.monotonic() - seen[2] > _RECENT_SEC:
+            if seen is None or time.monotonic() - seen[1] > _RECENT_SEC:
                 return None
-            return seen[0], seen[1]
+            return seen[0]
 
     def drop(self, session: Session) -> None:
         with self.lock:
             now = time.monotonic()
+            route = (session.chat_id, session.session_key, session.anchor_id,
+                     session.reply_route.thread_id, session.reply_in_thread)
             for key in _ids(session):
                 if not key.startswith("synthetic-"):
-                    self._recent[key] = (session.chat_id, session.session_key, now)
+                    self._recent[key] = (route, now)
                 if self.sessions.get(key) is session:
                     del self.sessions[key]
             while len(self._recent) > _RECENT_MAX:

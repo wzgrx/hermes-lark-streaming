@@ -11,7 +11,7 @@ import json
 import logging
 from collections.abc import Awaitable, Callable
 from functools import wraps
-from typing import Any, Concatenate, ParamSpec, TypeVar
+from typing import Any, Concatenate, ParamSpec, TypedDict, TypeVar, Unpack
 
 from ..card.model import TodoItem
 from ..card.redact import redact
@@ -20,6 +20,21 @@ from .tool_result import normalize_tool_completion
 _logger = logging.getLogger("hermes_lark_streaming")
 P = ParamSpec("P")
 R = TypeVar("R")
+
+
+class _ThreadOptions(TypedDict, total=False):
+    thread_id: str | None
+    reply_in_thread: bool
+
+
+class _DeliveryOptions(_ThreadOptions, total=False):
+    metadata: dict[str, Any] | None
+
+
+class _CompletionFlags(TypedDict, total=False):
+    partial: bool
+    answer_kept: bool
+    completed: bool
 
 
 def _controller() -> Any | None:
@@ -173,7 +188,7 @@ def on_feishu_normalize(
         real_thread,
         reply_to,
     )
-    if reply_to and source_thread and not real_thread:
+    if reply_to and source_thread and not real_thread and not str(source_thread).startswith("omt_"):
         source.thread_id = None
         event.source = source
     return False
@@ -200,10 +215,12 @@ _NO_NOTICE: str | None = None
 
 
 @_safe_async(_NO_NOTICE)
-async def on_outbound_text(ctrl: Any, *, chat_id: str, content: str, reply_to: str | None = None) -> str | None:
+async def on_outbound_text(
+    ctrl: Any, *, chat_id: str, content: str, reply_to: str | None = None, **route: Unpack[_DeliveryOptions]
+) -> str | None:
     """Feishu adapter ``send``: an id when the text was taken over (a line in the running card, or a recovered
     reply sent as a card), so the adapter skips its own send."""
-    taken = await ctrl.on_outbound(chat_id=chat_id, content=content, reply_to=reply_to)
+    taken = await ctrl.on_outbound(chat_id=chat_id, content=content, reply_to=reply_to, **route)
     return taken if isinstance(taken, str) else None
 
 
@@ -226,9 +243,10 @@ def on_message_started(
     anchor_id: str | None = None,
     session_key: str | None = None,
     text: str = "",
+    **route: Unpack[_ThreadOptions],
 ) -> None:
     ctrl.on_message_started(
-        message_id=message_id, chat_id=chat_id, anchor_id=anchor_id, session_key=session_key, text=text,
+        message_id=message_id, chat_id=chat_id, anchor_id=anchor_id, session_key=session_key, text=text, **route,
     )
 
 
@@ -245,11 +263,18 @@ async def on_message_completed_wait(
     context: dict[str, Any] | None = None,
     deliver_all_media: bool = False,
     session_key: str | None = None,
+    silent: bool = False,
+    **flags: Unpack[_CompletionFlags],
 ) -> bool:
     """Await card finalisation; True means the card carries the answer and Hermes must not resend it."""
+    mid = _mid(ctrl, message_id, session_key)
+    if silent:
+        if mid:
+            ctrl.on_aborted(message_id=mid)
+        return False
     return bool(
         await ctrl.on_completed_wait(
-            message_id=_mid(ctrl, message_id, session_key),
+            message_id=mid,
             answer=answer,
             is_error=is_error,
             duration=duration,
@@ -257,6 +282,7 @@ async def on_message_completed_wait(
             tokens=tokens,
             context=context,
             deliver_all_media=deliver_all_media,
+            **flags,
         )
     )
 
@@ -272,20 +298,36 @@ def on_message_needs_text_fallback(ctrl: Any, *, message_id: str, session_key: s
 
 @_safe_async(False)
 async def on_queued_followup_boundary(
-    ctrl: Any, *, message_id: str, result: dict[str, Any], interrupted: bool | None = None
+    ctrl: Any, *, message_id: str | None, result: dict[str, Any], interrupted: bool | None = None,
+    answer: str | None = None, silent: bool = False,
+    session_key: str | None = None, raw_result: dict[str, Any] | None = None,
 ) -> bool:
     """Complete the current card before Hermes drains a queued follow-up turn.
 
     Hermes decides on the raw result while its delivery result can be a separate dict, so follow the core's
     interrupt decision rather than the normalised dict's flag.
     """
+    mid = _mid(ctrl, message_id, session_key)
+    if silent:
+        if mid:
+            ctrl.on_aborted(message_id=mid)
+        return False
     if not isinstance(result, dict) or (bool(result.get("interrupted")) if interrupted is None else interrupted):
         return False
+    raw = raw_result if isinstance(raw_result, dict) else {}
+    flags: _CompletionFlags = {}
+    if result.get("partial") or raw.get("partial"):
+        flags["partial"] = True
+    if result.get("answer_kept") or raw.get("answer_kept"):
+        flags["answer_kept"] = True
+    if not result.get("completed", raw.get("completed", True)):
+        flags["completed"] = False
+    failed = bool(result.get("failed"))
     sent = bool(
         await ctrl.on_completed_wait(
-            message_id=message_id,
-            answer=result.get("final_response") or "",
-            is_error=bool(result.get("failed")),
+            message_id=mid,
+            answer=answer if answer is not None else result.get("final_response") or "",
+            is_error=failed,
             duration=0.0,
             model=result.get("model", ""),
             tokens={
@@ -296,16 +338,20 @@ async def on_queued_followup_boundary(
                 "used_tokens": result.get("last_prompt_tokens", 0),
                 "max_tokens": result.get("context_length", 0),
             },
-            # final_response is cleared below, so the gateway cannot scan MEDIA directives: the plugin delivers them.
-            deliver_all_media=True,
+            # The gateway skips the queued send, including its MEDIA scan.
+            deliver_all_media=not failed,
+            **flags,
         )
     )
     if sent:
         result["response_previewed"] = True
         result["already_sent"] = True
-        result["final_response"] = ""
-    else:
-        ctrl.consume_text_fallback(message_id)
+        if answer is None:  # Only the legacy hook suppresses delivery by clearing the result.
+            result["final_response"] = ""
+    elif mid:
+        ctrl.consume_text_fallback(mid)
+    elif session_key:
+        ctrl.consume_synthetic_fallback(session_key)
     return sent
 
 
@@ -408,6 +454,7 @@ def on_message_interrupted(
     chat_id: str,
     anchor_id: str | None = None,
     session_key: str | None = None,
+    **route: Unpack[_ThreadOptions],
 ) -> None:
     ctrl.on_interrupted(
         old_message_id=message_id,
@@ -415,6 +462,7 @@ def on_message_interrupted(
         chat_id=chat_id,
         anchor_id=anchor_id,
         session_key=session_key,
+        **route,
     )
 
 
@@ -433,6 +481,7 @@ def on_cron_deliver(
     job_id: str = "",
     media_files: object = None,
     execution_id: str = "",
+    force_document: bool = False,
 ) -> dict[str, object] | bool:
     """Send a cron result as a card; returns a receipt dict (with ``message_id``) on verified delivery.
 
@@ -448,17 +497,19 @@ def on_cron_deliver(
         job_id=job_id,
         media_files=media_files,
         execution_id=execution_id,
+        **({"force_document": True} if force_document else {}),
     )
     return result
 
 
 @_safe_async(False)
 async def on_background_deliver(
-    ctrl: Any, *, chat_id: str, preview: str, content: str, reply_to_message_id: str | None = None
+    ctrl: Any, *, chat_id: str, preview: str, content: str, reply_to_message_id: str | None = None,
+    **route: Unpack[_DeliveryOptions],
 ) -> bool:
     return bool(
         await ctrl.on_background_deliver(
-            chat_id=chat_id, preview=preview, content=content, reply_to_message_id=reply_to_message_id
+            chat_id=chat_id, preview=preview, content=content, reply_to_message_id=reply_to_message_id, **route
         )
     )
 

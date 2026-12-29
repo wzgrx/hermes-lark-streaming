@@ -149,7 +149,10 @@ class Pipeline:
             await ledger.acard_created(key, channel.card_id)
         try:
             if reply_to:
-                message_id = await client.reply_card(reply_to, channel, request_uuid=entry.request_uuid)
+                message_id = await client.reply_card(
+                    reply_to, channel, request_uuid=entry.request_uuid,
+                    **({"reply_in_thread": True} if session.reply_route.reply_in_thread else {}),
+                )
             else:
                 message_id = await client.send_card_entity(session.chat_id, channel, request_uuid=entry.request_uuid)
         except Exception as exc:
@@ -182,6 +185,8 @@ class Pipeline:
         try:
             return await self._attach(session, client, card, generation=f"{generation}-retry", reply_to=reply_to)
         except FeishuAPIError:
+            if not session.reply_route.allows_standalone_fallback:
+                raise
             previous = await self.rt.ledger.aget(self._delivery_key(session, f"{generation}-retry", "reply"))
             existing = CardChannel(previous.card_id) if previous and previous.card_id else None
             return await self._attach(
@@ -192,13 +197,17 @@ class Pipeline:
         """Create and attach the first card, then open the session for streaming."""
         if session.state is not State.IDLE:
             return
+        route = session.reply_route
+        if route.thread_id and route.message_id is None:
+            session.mark_failed()  # Only the native adapter can look up the topic anchor.
+            return
         session.state = State.CREATING
         try:
             client = await self.rt.client_for(session.chat_id)
             session.client = client
             card = self._initial_card(session)
             channel, message_id = await self._attach_with_fallback(
-                session, client, card, generation="0", reply_to=session.reply_target,
+                session, client, card, generation="0", reply_to=route.message_id,
             )
             self._adopt(session, channel, message_id, card)
             session.images = ImageResolver(client=client, on_image_resolved=lambda: self.schedule(session))
@@ -493,7 +502,7 @@ class Pipeline:
         try:
             card = self._initial_card(session)
             channel, message_id = await self._attach_with_fallback(
-                session, client, card, generation=str(generation), reply_to=session.reply_target,
+                session, client, card, generation=str(generation), reply_to=session.reply_route.message_id,
             )
             if not message_id:
                 raise RuntimeError("replacement card attach unconfirmed")
@@ -593,6 +602,7 @@ class Pipeline:
         if channel is None or client is None:
             return False
         closed = session.streaming_closed or not channel.streaming
+        update_unknown = False
         for attempt in range(_FINALIZE_ATTEMPTS):
             try:
                 if not closed:
@@ -618,9 +628,13 @@ class Pipeline:
                 _logger.warning("card finalize attempt %d failed: %s", attempt, type(exc).__name__, exc_info=True)
                 if session.guard is not None and session.guard.terminate("finalize", exc):
                     return False
+                if closed and classify_delivery_failure(exc) is DeliveryStatus.UNKNOWN:
+                    update_unknown = True  # The terminal update may have landed even if a later retry is rejected.
                 if attempt < _FINALIZE_ATTEMPTS - 1:
                     await asyncio.sleep(2 ** attempt)
         _logger.error("card finalize failed after %d attempts: card=%s", _FINALIZE_ATTEMPTS, channel.card_id[:12])
+        if update_unknown:
+            session.delivery_status = DeliveryStatus.UNKNOWN
         session.mark_failed()
         metrics.increment("card.completion_failed")
         return False

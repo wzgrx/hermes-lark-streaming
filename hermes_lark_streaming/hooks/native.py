@@ -1,7 +1,7 @@
 """Hermes native plugin integration: observer hooks and streaming-renderer capability detection.
 
-Hermes 0.21.x observer hooks carry no chat/message id and their return values are ignored, so they feed
-telemetry only and never own delivery. The reversible source injection (``table``) stays the card owner;
+Observer hooks report telemetry and session lifecycle events. They never own delivery.
+The reversible source injection (``table``) stays the card owner;
 if a future Hermes context exposes ``register_streaming_renderer``, that protocol takes over.
 
 Telemetry is forwarded to ``hermes_lark_streaming.session.observe(event, payload, session_key=...)`` when the
@@ -17,6 +17,7 @@ from contextvars import copy_context
 from typing import Any
 
 from ..metrics import metrics
+from .bridge import _controller
 
 PROTOCOL_METHOD = "register_streaming_renderer"
 OBSERVER_HOOKS = (
@@ -69,7 +70,7 @@ class NativeStreamingRenderer:
 
 
 class HermesObserverBridge:
-    """Low-cost counters over the stable native hook surface; never renders or suppresses anything."""
+    """Count native events and notify the active controller of stops and approval outcomes."""
 
     @staticmethod
     def on_stream_start(**payload: Any) -> None:
@@ -103,6 +104,14 @@ class HermesObserverBridge:
     @staticmethod
     def agent_loop_stopped(**payload: Any) -> None:
         metrics.increment("hermes.agent.stopped")
+        try:
+            ctrl = _controller()
+            if ctrl is not None:
+                ctrl.on_loop_stopped(
+                    session_key=payload.get("session_key") or session_key(), reason=str(payload.get("reason") or "")
+                )
+        except Exception:
+            _logger.debug("agent stop observer failed")
 
     @staticmethod
     def pre_approval_request(**payload: Any) -> None:
@@ -114,6 +123,12 @@ class HermesObserverBridge:
         choice = str(payload.get("choice") or "").strip().lower()
         if choice in {"timeout", "deny"}:
             metrics.increment(f"hermes.approval.{choice}")
+        try:
+            ctrl = _controller()
+            if ctrl is not None:
+                ctrl.on_approval_settled(session_key=payload.get("session_key") or session_key())
+        except Exception:
+            _logger.debug("approval observer failed")
 
 
 def session_key() -> str | None:
