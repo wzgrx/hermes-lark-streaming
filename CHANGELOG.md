@@ -1,6 +1,10 @@
 # 更新记录
 
 
+## 1.17.1 - 2026-12-30
+
+- Fix `BG_DELIVER` hook injection ordering on Hermes `d4e38ee1+` so background delivery runs after Hermes prompt/response sanitization and reuses sanitized `preview`, preserving legacy-layout compatibility (verified via Astra 6.3 `xhigh` gate).
+
 ## 1.17.0 - 2026-12-29
 
 - 适配 Hermes `a892beb8c6cd` 新拆分轮次架构与官方 Feishu `2.2.1` 插件，23 处注入点双基线校验通过。

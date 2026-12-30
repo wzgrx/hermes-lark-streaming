@@ -130,6 +130,41 @@ class AfterAssign:
 
 
 @dataclass(frozen=True)
+class AfterBackgroundText:
+    """Follow image extraction through Hermes' optional reply scrub in the same block."""
+
+    def describe(self) -> str:
+        return "background text extraction and sanitization"
+
+    def find(self, source: str) -> list[Site]:
+        lines = source.splitlines()
+        sites: list[Site] = []
+        for parent in ast.walk(ast.parse(source)):
+            for _, block in ast.iter_fields(parent):
+                if not isinstance(block, list):
+                    continue
+                for i, node in enumerate(block):
+                    if not isinstance(node, ast.Assign) or len(node.targets) != 1:
+                        continue
+                    if ast.unparse(node.targets[0]) != "(images, text_content)":
+                        continue
+                    anchor = next((s for s in block[i + 1 :] if _scrubs_background_text(s)), node)
+                    if anchor.end_lineno is not None:
+                        sites.append(Site(anchor.end_lineno, indent_of(lines, anchor.lineno - 1)))
+        return sites
+
+
+def _scrubs_background_text(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and ast.unparse(node.targets[0]) == "text_content"
+        and isinstance(node.value, ast.Call)
+        and ast.unparse(node.value.func) == "_sanitize_gateway_final_response"
+    )
+
+
+@dataclass(frozen=True)
 class AfterStopCommand:
     """After ``await self._interrupt_and_clear_session(..., invalidation_reason="stop_command")``."""
 

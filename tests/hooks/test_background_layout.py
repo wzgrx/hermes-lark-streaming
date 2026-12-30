@@ -14,6 +14,41 @@ SOURCE = """async def deliver(adapter, source, response, prompt, event_message_i
     images, text_content = adapter.extract_images(response)
     await adapter.send(text_content)
 """
+SANITIZED = """def _sanitize_gateway_final_response(platform, text, **kwargs):
+    return text.replace("secret", "")
+
+async def deliver(adapter, source, response, prompt, event_message_id):
+    quoted_prompt = _sanitize_gateway_final_response(source.platform, prompt, replace_errors=False)
+    preview = quoted_prompt[:60] + ("..." if len(quoted_prompt) > 60 else "")
+    media_files = []
+    if response:
+        images, text_content = adapter.extract_images(response)
+        text_content = _sanitize_gateway_final_response(
+            source.platform, text_content, replace_errors=True)
+    if text_content:
+        await adapter.send(text_content)
+    for image in images:
+        await adapter.send(image)
+"""
+
+
+@pytest.mark.parametrize("accepted, images", [(True, []), (True, ["image"]), (False, []), (RuntimeError(), [])])
+def test_sanitized_background_delivery(tmp_path: Path, accepted: bool | Exception, images: list[str]) -> None:
+    target = tmp_path / "gateway/run_background.py"
+    target.parent.mkdir(parents=True)
+    target.write_text(SANITIZED)
+    Engine(tmp_path, [BG]).install()
+    namespace = {}
+    exec(target.read_text(), namespace)
+    adapter = SimpleNamespace(extract_images=lambda text: (images, text), send=AsyncMock())
+    source = SimpleNamespace(platform=SimpleNamespace(value="feishu"), chat_id="chat")
+    hook = AsyncMock(side_effect=[accepted])
+    preview = "" if images else "task"
+    with patch("hermes_lark_streaming.hooks.bridge.on_background_deliver", hook):
+        asyncio.run(namespace["deliver"](adapter, source, "secretanswer", "secret" + preview, "message"))
+    hook.assert_awaited_once_with(chat_id="chat", preview=preview, content="answer", reply_to_message_id="message")
+    expected = images if accepted is True else ["answer"]
+    assert [call.args[0] for call in adapter.send.await_args_list] == expected
 
 
 @pytest.mark.parametrize("moved", [False, True])

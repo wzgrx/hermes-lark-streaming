@@ -10,7 +10,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from . import snippets
-from .locators import AfterAssign, AfterStopCommand, Before, BeforeInFunc, FuncBody, Locator
+from .locators import AfterAssign, AfterBackgroundText, AfterStopCommand, Before, BeforeInFunc, FuncBody, Locator
 
 MARKER_PREFIX = "HERMES_LARK"
 
@@ -153,7 +153,7 @@ INJECTIONS: tuple[Injection, ...] = (
     Injection(
         "BG_DELIVER",
         GATEWAY_TURN,
-        (AfterAssign("(images, text_content)"),),
+        (AfterBackgroundText(),),
         snippets.bg_deliver,
         ("on_background_deliver",),
         moved_to="gateway/run_background.py",
