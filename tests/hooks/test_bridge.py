@@ -55,7 +55,9 @@ async def test_async_calls_forward(controller: MagicMock) -> None:
     assert await bridge.on_message_completed_wait(message_id="m", answer="a", tokens={"x": 1}) is True
     assert controller.on_completed_wait.await_args.kwargs == {
         "message_id": "m", "answer": "a", "is_error": False, "duration": 0.0, "model": "",
-        "tokens": {"x": 1}, "context": None, "deliver_all_media": False,
+        "tokens": {"x": 1}, "context": None, "deliver_all_media": False, "completed": True,
+        "partial": False, "answer_kept": True, "answer_text": None, "runtime_reply": False,
+        "output_capped": False, "error": None, "outcome_out": {},
     }  # fmt: skip
     assert await bridge.on_session_aborted(session_key="k") is True
     controller.on_session_aborted.assert_awaited_once_with(session_key="k")
@@ -122,8 +124,20 @@ def test_cron_deliver_forwards_all_arguments(controller: MagicMock) -> None:
     assert result == {"message_id": "om"}
     controller.on_cron_deliver.assert_called_once_with(
         chat_id="c1", content="hello", loop=loop, task_name="t", run_time="r", job_id="j", media_files=None,
-        execution_id="",
+        execution_id="", for_failure=False, last_run_at=None, started_at=None,
     )
+
+
+async def test_legacy_controller_signatures(controller: MagicMock) -> None:
+    async def complete(*, completed: bool, is_error: bool) -> bool:
+        return completed and is_error
+
+    controller.on_completed_wait = complete
+    assert await bridge.on_message_completed_wait(message_id="m", completed=None, error="cut", outcome_out={})
+    controller.on_cron_deliver = lambda *, execution_id: {"message_id": execution_id}
+    assert bridge.on_cron_deliver(chat_id="c", content="x", execution_id="e", for_failure=True) == {
+        "message_id": "e:failure"
+    }
 
 
 def test_tool_update_normalizes_terminal_failure(controller: MagicMock) -> None:
@@ -143,6 +157,20 @@ def test_tool_start_detail_is_untouched(controller: MagicMock) -> None:
 
 
 class TestFollowupBoundary:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "receipt, delivered",
+        [({}, False), ({"media_delivered": False}, False),
+         ({"media_delivered": 1}, False), ({"media_delivered": True}, True)],
+    )
+    async def test_legacy_media_receipt(self, controller: MagicMock, receipt: dict[str, Any], delivered: bool) -> None:
+        controller.on_completed_wait = AsyncMock(return_value=True)
+        media = 'MEDIA:"/tmp/my report.pdf"'
+        result: dict[str, Any] = {"final_response": f"报告 {media}\n```\nMEDIA:/tmp/example.pdf\n```"}
+        assert await bridge.on_queued_followup_boundary(message_id="m", result=result, outcome_out=receipt)
+        assert result["media_already_delivered"] is delivered
+        assert result["final_response"] == ("" if delivered else media)
+
     @pytest.mark.asyncio
     async def test_marks_result_when_card_sent(self, controller: MagicMock) -> None:
         controller.on_completed_wait = AsyncMock(return_value=True)

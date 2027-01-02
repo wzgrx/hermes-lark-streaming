@@ -117,3 +117,8 @@ def classify_delivery_failure(error: BaseException) -> DeliveryStatus:
     if isinstance(error, FeishuAPIError) and error.code and not error.transient:
         return DeliveryStatus.NOT_SENT
     return DeliveryStatus.UNKNOWN
+
+
+def is_definitely_rejected(exc: BaseException) -> bool:
+    """Only a confirmed rejection allows the caller to reuse a sequence."""
+    return classify_delivery_failure(exc) is DeliveryStatus.NOT_SENT

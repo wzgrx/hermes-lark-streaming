@@ -1,7 +1,6 @@
 """Keep the Lark SDK's logger from leaking credentials or reporting clean shutdowns as errors.
 
-The SDK logs the connection URL at INFO, and that URL carries ``access_key`` and ``ticket`` query
-parameters. A logger filter redacts them whatever level the SDK configures later, and drops the
+Older SDKs log raw connection URLs. Mask any remaining secrets in all versions and drop the
 "receive message loop exit" record the SDK emits for a normal close (1000).
 """
 
@@ -11,7 +10,9 @@ import logging
 import re
 
 LOGGER_NAME = "Lark"
-_SECRET_QUERY = re.compile(r"((?:access_key|ticket|device_id|service_id)=)[^&\s'\"]+", re.IGNORECASE)
+_SECRET_QUERY = re.compile(
+    r"((?:access_key|ticket|device_id|service_id|token)=)(?!\*{3}(?:[&\s'\"]|$))[^&\s'\"]+", re.IGNORECASE
+)
 
 
 def _is_normal_close(message: str) -> bool:

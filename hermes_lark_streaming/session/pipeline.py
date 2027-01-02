@@ -7,8 +7,6 @@ Everything here runs on the gateway event loop. The :class:`Flusher` serializes 
 from __future__ import annotations
 
 import asyncio
-import contextlib
-import json
 import logging
 import time
 import uuid
@@ -17,7 +15,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from ..card import render
-from ..card.model import BlockKind, Phase, RenderOptions
+from ..card.model import BlockKind, Phase, RenderOptions, TurnView
 from ..config import ConfigSource, Settings
 from ..metrics import metrics
 from ..transport import (
@@ -33,17 +31,17 @@ from ..transport import (
     UnavailableGuard,
     classify_delivery_failure,
 )
-from ..transport.errors import CARDKIT_CONTENT_FAILED, CARDKIT_RATE_LIMITED, ElementNotFoundError
+from ..transport.errors import CARDKIT_RATE_LIMITED, ElementNotFoundError
 from ..transport.ledger import IDEMPOTENCY_RETRY_WINDOW_SEC
 from ..transport.media import strip_media_directives
 from ..transport.open_cards import OpenCards
+from .rollover import Rollover, signature
 from .state import Session, State
 
 _logger = logging.getLogger("hermes_lark_streaming")
 
 TICK_SEC = 3.0  # live clock refresh while a turn is running
 _FINALIZE_ATTEMPTS = 3
-_ROLLOVER_RETRY_SEC = 20.0
 _CLOSED_INTERVAL_SEC = 1.0  # flush interval once the streaming window closed (no typewriter)
 _UNCERTAIN_NOTICE = (
     "⚠️ 卡片投递确认在网络响应阶段中断; 卡片可能已经送达。请先刷新当前会话, 再决定是否重试。\n"
@@ -67,13 +65,10 @@ class Runtime:
         return self.source.settings()
 
 
-def signature(value: Any) -> str:
-    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-
-
 class Pipeline:
     def __init__(self, runtime: Runtime) -> None:
         self.rt = runtime
+        self._cards = Rollover(self)
 
     # ---------------------------------------------------------------- creation
 
@@ -83,7 +78,7 @@ class Pipeline:
         flusher.configure_adaptive(enabled=pressure.enabled, min_ms=pressure.min_ms, max_ms=pressure.max_ms)
         return flusher
 
-    def _view(self, session: Session) -> Any:
+    def _view(self, session: Session) -> TurnView:
         """The live view with answer text made card-safe: MEDIA directives stripped, known images swapped in."""
         view = session.view(Phase.RUNNING)
         blocks = tuple(
@@ -91,6 +86,16 @@ class Pipeline:
             for b in view.blocks
         )
         return replace(view, blocks=blocks)
+
+    def pending_block_keys(self, session: Session, view: TurnView) -> set[str]:
+        """An earlier block can change after later blocks were confirmed (e.g. image resolution)."""
+        opts = self.opts()
+        pending = set()
+        for block in view.blocks:
+            elements = render.block_elements(replace(view, blocks=(block,)), opts, streaming=True)
+            if any(session.pushed.get(e["element_id"]) != signature(e) for e in elements):
+                pending.add(block.key)
+        return pending
 
     @staticmethod
     def _clean_answer(session: Session, text: str) -> str:
@@ -105,93 +110,10 @@ class Pipeline:
         opts = self.rt.settings.render
         return opts if self.rt.source.show_tool_use else replace(opts, show_process=False)
 
-    @staticmethod
-    def _delivery_key(session: Session, generation: str, route: str) -> str:
-        return f"stream:{session.message_id}:generation:{generation}:route:{route}"
-
-    async def _attach(
-        self,
-        session: Session,
-        client: CardKitClient,
-        card: dict[str, Any],
-        *,
-        generation: str,
-        reply_to: str | None,
-        existing: CardChannel | None = None,
-    ) -> tuple[CardChannel, str]:
-        """Create the card entity and attach it to the chat with a restart-stable idempotency UUID.
-
-        Returns ``(channel, message_id)``; an empty message id means the attach outcome is unknown.
-        """
-        ledger = self.rt.ledger
-        route = "reply" if reply_to else "chat"
-        key = self._delivery_key(session, generation, route)
-        entry = await ledger.abegin(key, f"card.{route}")
-        session.delivery_key, session.delivery_status = key, entry.status
-
-        if entry.status is DeliveryStatus.DELIVERED and entry.card_id and entry.message_id:
-            metrics.increment("delivery.recovered_delivered")
-            return CardChannel(entry.card_id), entry.message_id
-        if entry.status is DeliveryStatus.UNKNOWN and time.time() - entry.created_at >= IDEMPOTENCY_RETRY_WINDOW_SEC:
-            # Reusing the UUID after Lark's one-hour dedup window could create a second card.
-            session.delivery_status = DeliveryStatus.UNKNOWN
-            metrics.increment("delivery.expired_unknown_held")
-            return CardChannel(entry.card_id) if entry.card_id else (existing or CardChannel("")), ""
-
-        channel = existing if existing is not None else (CardChannel(entry.card_id) if entry.card_id else None)
-        if channel is None:
-            try:
-                channel = await client.create_card(card)
-            except Exception:
-                await ledger.afailed(key, DeliveryStatus.NOT_SENT)  # no message was attached; never left pending
-                session.delivery_status = DeliveryStatus.NOT_SENT
-                raise
-            await ledger.acard_created(key, channel.card_id)
-        try:
-            if reply_to:
-                message_id = await client.reply_card(
-                    reply_to, channel, request_uuid=entry.request_uuid,
-                    **({"reply_in_thread": True} if session.reply_route.reply_in_thread else {}),
-                )
-            else:
-                message_id = await client.send_card_entity(session.chat_id, channel, request_uuid=entry.request_uuid)
-        except Exception as exc:
-            status = classify_delivery_failure(exc)
-            await ledger.afailed(key, status, error_code=exc.code if isinstance(exc, FeishuAPIError) else 0)
-            session.delivery_status = status
-            metrics.increment(f"delivery.{status.value}")
-            if status is DeliveryStatus.UNKNOWN:
-                _logger.warning("card attach outcome unknown: msg=%s route=%s", session.message_id[:12], route)
-                return channel, ""
-            raise
-        await ledger.adelivered(key, card_id=channel.card_id, message_id=message_id)
-        session.delivery_status = DeliveryStatus.DELIVERED
-        metrics.increment("delivery.delivered")
-        return channel, message_id
-
     async def _attach_with_fallback(
         self, session: Session, client: CardKitClient, card: dict[str, Any], *, generation: str, reply_to: str | None,
     ) -> tuple[CardChannel, str]:
-        """Reply path, then a second reply with a new entity, then a plain chat send.
-
-        Only a structured 230099 (content rejected, nothing created) enters the fallbacks; ambiguous
-        outcomes never do.
-        """
-        try:
-            return await self._attach(session, client, card, generation=generation, reply_to=reply_to)
-        except FeishuAPIError as error:
-            if error.code != CARDKIT_CONTENT_FAILED:
-                raise
-        try:
-            return await self._attach(session, client, card, generation=f"{generation}-retry", reply_to=reply_to)
-        except FeishuAPIError:
-            if not session.reply_route.allows_standalone_fallback:
-                raise
-            previous = await self.rt.ledger.aget(self._delivery_key(session, f"{generation}-retry", "reply"))
-            existing = CardChannel(previous.card_id) if previous and previous.card_id else None
-            return await self._attach(
-                session, client, card, generation=f"{generation}-standalone", reply_to=None, existing=existing,
-            )
+        return await self._cards.attach_with_fallback(session, client, card, generation=generation, reply_to=reply_to)
 
     async def create(self, session: Session) -> None:
         """Create and attach the first card, then open the session for streaming."""
@@ -209,7 +131,7 @@ class Pipeline:
             channel, message_id = await self._attach_with_fallback(
                 session, client, card, generation="0", reply_to=route.message_id,
             )
-            self._adopt(session, channel, message_id, card)
+            self._cards.adopt(session, channel, message_id, card)
             session.images = ImageResolver(client=client, on_image_resolved=lambda: self.schedule(session))
             if not message_id and session.delivery_status is DeliveryStatus.UNKNOWN:
                 await self._notify_uncertain(session)
@@ -232,22 +154,6 @@ class Pipeline:
         except Exception:
             _logger.exception("card creation failed")
             session.mark_failed()
-
-    def _adopt(self, session: Session, channel: CardChannel, message_id: str, card: dict[str, Any]) -> None:
-        """Make ``channel`` the active card and remember which elements it already contains."""
-        prev_card_id = session.channel.card_id if session.channel is not None else None
-        if prev_card_id != channel.card_id:
-            session.recovery_attempts = 0
-            session.resync_needed = False
-        session.channel = channel
-        session.card_msg_id = message_id or None
-        session.card_started = time.monotonic()
-        session.streaming_closed = False
-        elements = card["body"]["elements"]
-        session.pushed = {e["element_id"]: signature(e) for e in elements if e.get("element_id")}
-        session.inserted = set(session.pushed)
-        if message_id and self.rt.open_cards is not None:
-            self.rt.open_cards.add(channel.card_id, session.chat_id, message_id)
 
     async def _notify_uncertain(self, session: Session) -> None:
         if session.delivery_notice_sent:
@@ -345,8 +251,7 @@ class Pipeline:
             return
         view = self._view(session)
         elements = render.streaming_elements(view, self.opts())
-        too_big = render.count_elements(elements) > render.ELEMENT_BUDGET and len(view.blocks) > 1
-        if too_big and await self.handoff(session, reason="elements"):
+        if await self._cards.overflow(session, view, elements):
             return
 
         actions: list[dict[str, Any]] = []
@@ -450,7 +355,7 @@ class Pipeline:
         try:
             card = self._initial_card(session)
             await session.client.update_card(session.channel, card)
-            self._adopt(session, session.channel, session.card_msg_id or "", card)
+            self._cards.adopt(session, session.channel, session.card_msg_id or "", card)
             session.stream_failures, session.stream_retry_after = 0, 0.0
             if session.flusher is not None:
                 session.flusher.request_reflush()
@@ -458,128 +363,28 @@ class Pipeline:
             _logger.exception("card element recovery failed: op=%s", operation)
             session.mark_failed()
 
-    # ---------------------------------------------------------------- rollover
+    async def rollover(self, session: Session) -> bool:
+        return await self._cards.rollover(session)
 
-    async def _maybe_rollover(self, session: Session) -> bool:
-        if not self.rt.settings.rollover:
-            return False  # one card per turn; see flush for life after the streaming window
-        if session.card_msg_id is None or not session.card_started or session.handoff_in_progress:
-            return False
-        now = time.monotonic()
-        age = now - session.card_started
-        if not (session.streaming_closed or age >= self.rt.settings.rollover_sec) or now < session.rollover_retry_after:
-            return False
-        if await self.handoff(session, reason="closed" if session.streaming_closed else "time_limit"):
-            return True
-        session.rollover_retry_after = time.monotonic() + _ROLLOVER_RETRY_SEC
-        return False
+    _maybe_rollover = rollover
 
     async def handoff(self, session: Session, *, reason: str) -> bool:
-        """Seal the current card (marked as continued) and keep streaming on a fresh one.
+        return await self._cards.handoff(session, reason=reason)
 
-        The new card is created first, so a failure leaves the old card open and usable.
-        """
-        old_channel, client = session.channel, session.client
-        if old_channel is None or client is None:
-            return False
-        generation = session.delivery_generation + 1
-        prior = (session.delivery_key, session.delivery_status)
-        # Anything the old card should still show is in the view built *before* offsets move.
-        sealed_view = session.view(Phase.RUNNING, continued=True)
-        steps_total = session.tracker.count
-        failed_total = session.steps_offset_failed + sum(
-            s.status.value == "failed" for s in sealed_view.steps)
-        old_offsets = (session.steps_offset, session.steps_offset_failed, session.answers_offset,
-                       session.thoughts_offset)
-        session.steps_offset, session.steps_offset_failed = steps_total, failed_total
-        session.answers_offset, session.thoughts_offset = len(session.answers), len(session.thoughts)
-        session.close_entry()
-        old_blocks = session.blocks_offset
-        session.blocks_offset = len(session.timeline)
-        session.last_was_answer = False
-        if reason != "prompt":  # a prompt split is a pause, not a continuation
-            session.add_note("接上一张卡片", label=f"↪ 第 {session.card_index + 1} 张卡片")
-        try:
-            card = self._initial_card(session)
-            channel, message_id = await self._attach_with_fallback(
-                session, client, card, generation=str(generation), reply_to=session.reply_route.message_id,
-            )
-            if not message_id:
-                raise RuntimeError("replacement card attach unconfirmed")
-        except BaseException as exc:  # a cancelled handoff must roll back too, or content lands on no card
-            session.delivery_key, session.delivery_status = prior
-            (session.steps_offset, session.steps_offset_failed, session.answers_offset,
-             session.thoughts_offset) = old_offsets
-            session.blocks_offset = old_blocks
-            del session.timeline[len(session.timeline) - (1 if reason != "prompt" else 0):]  # take the label back
-            if not isinstance(exc, Exception):
-                raise
-            _logger.warning("card handoff failed; keeping the current card: msg=%s", session.message_id[:12],
-                            exc_info=True)
-            return False
-        session.delivery_generation = generation
-        if reason != "prompt":
-            session.card_index += 1
-        try:
-            await self._seal(client, old_channel, sealed_view)
-        finally:
-            self._adopt(session, channel, message_id, card)
-            session.stream_failures, session.stream_retry_after = 0, 0.0
-        _logger.info("card handoff: msg=%s reason=%s old=%s new=%s", session.message_id[:12], reason,
-                     old_channel.card_id[:12], channel.card_id[:12])
-        if session.flusher is not None:
-            session.flusher.request_reflush()
-        return True
+    async def handoff_for_prompt(self, session: Session) -> bool:
+        return await self._cards.handoff_for_prompt(session)
 
-    async def _seal(self, client: CardKitClient, channel: CardChannel, view: Any) -> None:
-        card = render.render_final(view, self.opts())
-        try:
-            if channel.streaming:
-                try:
-                    await client.close_streaming(channel)
-                except StreamingClosedError:
-                    channel.streaming = False
-            await client.update_card(channel, card)
-            if self.rt.open_cards is not None:
-                self.rt.open_cards.remove(channel.card_id)
-        except Exception:
-            _logger.warning("sealing the old card failed; continuing", exc_info=True)
+    async def mark_interrupted(self, client: CardKitClient, card_id: str) -> None:
+        await self._cards.mark_interrupted(client, card_id)
 
     async def refresh_finished(self, session: Session) -> None:
         """Re-render a finished card (background subagents kept reporting after its turn ended)."""
         channel, client = session.channel, session.client
         if channel is None or client is None or session.final_phase is None:
             return
+        session.clean_answers()
         view = session.view(session.final_phase, finished=True)
         await client.update_card(channel, render.render_final(view, self.opts()))
-
-    async def mark_interrupted(self, client: CardKitClient, card_id: str) -> None:
-        """Close a card left live by a turn that died with its gateway, keeping what it already shows.
-
-        The old process's sequence counter is gone; a wall-clock second is above anything a turn uses
-        (a few hundred writes), and the channel skips ahead on a conflict anyway.
-        """
-        channel = CardChannel(card_id, sequence=int(time.time()))
-        partial = render.partial_for(render.interrupted_status())
-        await client.batch_update(channel, [{"action": "partial_update_element", "params": {
-            "element_id": render.STATUS_ID, "partial_element": partial,
-        }}])
-        with contextlib.suppress(Exception):  # already closed by Feishu after ten minutes, usually
-            await client.close_streaming(channel)
-
-    async def handoff_for_prompt(self, session: Session) -> bool:
-        """Clarify/approval: flush, then move the rest of the turn onto a fresh card."""
-        session.handoff_in_progress = True
-        try:
-            if session.flusher is not None:
-                await session.flusher.wait_for_flush()
-                try:
-                    await session.flusher.flush_now(lambda: self.flush(session))
-                except Exception:
-                    _logger.debug("pre-handoff flush failed", exc_info=True)
-            return await self.handoff(session, reason="prompt")
-        finally:
-            session.handoff_in_progress = False
 
     # ---------------------------------------------------------------- finalize
 
@@ -595,20 +400,21 @@ class Pipeline:
             session.tracker.unconfirm_running()
         if session.images is not None:
             session.answers = [await self._resolve(session, t) for t in session.answers]
-        session.answers = [strip_media_directives(t) for t in session.answers]
+        session.clean_answers()
         view = session.view(phase, finished=True)
         card = render.render_final(view, self.opts())
         channel, client = session.channel, session.client
         if channel is None or client is None:
             return False
         closed = session.streaming_closed or not channel.streaming
-        update_unknown = False
+        attach_status = session.delivery_status
         for attempt in range(_FINALIZE_ATTEMPTS):
             try:
                 if not closed:
                     await client.close_streaming(channel)
                     closed = True
                 await client.update_card(channel, card)
+                session.delivery_status = attach_status
                 session.state = {Phase.FAILED: State.FAILED, Phase.STOPPED: State.ABORTED}.get(phase, State.COMPLETED)
                 session.final_phase = phase
                 if self.rt.open_cards is not None:
@@ -617,24 +423,23 @@ class Pipeline:
                 _logger.info("card finalized: msg=%s card=%s phase=%s steps=%d failed=%d elapsed=%.1fs",
                              session.message_id[:12], channel.card_id[:12], phase.value, view.total_steps,
                              view.failed_steps, view.elapsed_s or 0.0)
-                if session.delivery_status is DeliveryStatus.UNKNOWN:
+                if session.delivery_status is DeliveryStatus.UNKNOWN or session.prior_seal_uncertain:
                     await self._notify_uncertain(session)
-                return True
+                return session.delivery_status is not DeliveryStatus.UNKNOWN
             except StreamingClosedError:
                 closed = True
                 session.streaming_closed = True
                 continue
             except Exception as exc:
                 _logger.warning("card finalize attempt %d failed: %s", attempt, type(exc).__name__, exc_info=True)
+                if closed and classify_delivery_failure(exc) is DeliveryStatus.UNKNOWN:
+                    # Keep ambiguity through cancellation, guard termination or a later rejection.
+                    session.delivery_status = DeliveryStatus.UNKNOWN
                 if session.guard is not None and session.guard.terminate("finalize", exc):
                     return False
-                if closed and classify_delivery_failure(exc) is DeliveryStatus.UNKNOWN:
-                    update_unknown = True  # The terminal update may have landed even if a later retry is rejected.
                 if attempt < _FINALIZE_ATTEMPTS - 1:
                     await asyncio.sleep(2 ** attempt)
         _logger.error("card finalize failed after %d attempts: card=%s", _FINALIZE_ATTEMPTS, channel.card_id[:12])
-        if update_unknown:
-            session.delivery_status = DeliveryStatus.UNKNOWN
         session.mark_failed()
         metrics.increment("card.completion_failed")
         return False

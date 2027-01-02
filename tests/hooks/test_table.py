@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import importlib
 import re
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -91,8 +92,9 @@ def extract_api_error_context(error):
     lines.insert(site.index, render_block(injection, site.indent))
     namespace = {}
     exec("".join(lines), namespace)
-    error = SimpleNamespace(body={"error": {"details": {"reset_at": 123}}})
-    assert namespace["extract_api_error_context"](error) == {"reset_at": 123}
+    future = int(time.time()) + 3600
+    error = SimpleNamespace(body={"error": {"details": {"reset_at": future}}})
+    assert namespace["extract_api_error_context"](error) == {"reset_at": future}
     with pytest.raises(PatchError, match="2 candidates"):
         resolve(injection, source + "    return context\n")
     with pytest.raises(PatchError, match="cannot find"):

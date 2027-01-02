@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -36,6 +36,11 @@ def _walk(value: Any) -> Iterator[Any]:
             yield from _walk(child)
 
 
+def encode_card_json(card: Mapping[str, Any]) -> str:
+    """Encode the exact CardKit payload used for both byte limits and delivery."""
+    return json.dumps(dict(card), ensure_ascii=False, separators=(",", ":"))
+
+
 def inspect_card(card: dict[str, Any]) -> CardInspection:
     nodes = list(_walk(card))
     elements = sum(1 for node in nodes if isinstance(node, dict) and isinstance(node.get("tag"), str))
@@ -44,7 +49,7 @@ def inspect_card(card: dict[str, Any]) -> CardInspection:
         for node in nodes
         if isinstance(node, dict) and node.get("tag") in {"markdown", "lark_md"}
     )
-    size = len(json.dumps(card, ensure_ascii=False, separators=(",", ":")).encode())
+    size = len(encode_card_json(card).encode("utf-8"))
     return CardInspection(
         size,
         elements,

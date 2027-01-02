@@ -3,7 +3,8 @@ from unittest.mock import patch
 
 import pytest
 
-from hermes_lark_streaming.card.model import Phase
+from hermes_lark_streaming.card.model import BlockKind, Phase
+from hermes_lark_streaming.session.agents import MAX_AGENTS
 from hermes_lark_streaming.session.state import State
 from hermes_lark_streaming.transport import DeliveryStatus, FeishuAPIError
 
@@ -76,7 +77,9 @@ async def test_static_routes_and_document_cron(make_controller, client):
     assert not ctl.on_cron_deliver(chat_id="c", content="正文", loop=None, force_document=True, media_files=["a"])
 
 
-@pytest.mark.parametrize("flags", [{}, {"partial": True, "answer_kept": True}, {"completed": False}])
+@pytest.mark.parametrize("flags", [
+    {}, {"partial": True}, {"partial": True, "answer_kept": True}, {"completed": False},
+])
 async def test_corrected_final_answer_and_partial_stop(make_controller, client, flags):
     ctl = make_controller()
     session = await start(ctl)
@@ -90,13 +93,42 @@ async def test_corrected_final_answer_and_partial_stop(make_controller, client, 
     assert ("中断" in card) == bool(flags)
 
 
+@pytest.mark.parametrize("flags, phase, expected", [
+    ({"completed": None}, Phase.DONE, "修正"),
+    ({"answer_text": "最终正文"}, Phase.DONE, "最终正文"),
+    ({"error": "修正", "partial": True}, Phase.FAILED, "旧文"),
+    ({"error": "故障", "partial": True}, Phase.FAILED, "修正"),
+    ({"partial": True, "answer_kept": False}, Phase.STOPPED, "旧文"),
+])
+async def test_completion_keeps_only_model_text(make_controller, flags, phase, expected):
+    ctl = make_controller()
+    session = await start(ctl)
+    ctl.on_answer(message_id="om_1", text="旧文")
+    assert await ctl.on_completed_wait(message_id="om_1", answer="修正", **flags)
+    assert session.final_phase is phase and session.answers == [expected]
+    if phase is Phase.DONE:
+        assert not any(e.kind is BlockKind.NOTE for e in session.timeline)
+
+
+async def test_runtime_notice_with_corrected_body(make_controller):
+    ctl = make_controller()
+    session = await start(ctl)
+    ctl.on_answer(message_id="om_1", text="旧文")
+    assert await ctl.on_completed_wait(message_id="om_1", runtime_reply=True, answer_kept=False,
+                                       answer_text="修正", answer="修正\n\n达到上限", output_capped=True)
+    assert session.final_phase is Phase.STOPPED and session.answers == ["修正"]
+    assert [e.text for e in session.timeline if e.kind is BlockKind.NOTE] == ["达到上限"]
+
+
 @pytest.mark.parametrize("error, replay", [(FeishuAPIError("bad", 99991), True), (TimeoutError(), False)])
 async def test_only_rejected_final_update_allows_replay(make_controller, client, error, replay):
     ctl = make_controller()
     await start(ctl)
     client.fail["update_card"] = error
     with patch("hermes_lark_streaming.session.pipeline._FINALIZE_ATTEMPTS", 1):
-        assert await ctl.on_completed_wait(message_id="om_1", answer="正文") is not replay
+        receipt = {}
+        assert await ctl.on_completed_wait(message_id="om_1", answer="正文", outcome_out=receipt) is not replay
+    assert receipt == {"card_sent": False, "delivery_uncertain": not replay, "media_delivered": True}
     assert ctl.consume_text_fallback("om_1") is replay
     assert not ctl.consume_text_fallback("om_1")
 
@@ -158,6 +190,54 @@ async def test_queued_media_on_unknown_update_or_failed_turn(make_controller, cl
         else:
             assert session.delivery_status is DeliveryStatus.UNKNOWN
             media.assert_awaited_once_with(client, "oc_1", [str(pdf)], reply_to="om_1")
+
+
+@pytest.mark.parametrize("sent", [0, 1, 2])
+async def test_media_receipt_requires_every_file(make_controller, tmp_path, sent):
+    ctl = make_controller()
+    await start(ctl)
+    files = [tmp_path / name for name in ("a.pdf", "b.pdf")]
+    for path in files:
+        path.write_bytes(b"%PDF-1.4\n")
+    receipt = {}
+    with patch("hermes_lark_streaming.session.controller.deliver_media_files", return_value=sent):
+        assert await ctl.on_completed_wait(message_id="om_1", answer="\n".join(f"MEDIA:{p}" for p in files),
+                                           deliver_all_media=True, outcome_out=receipt)
+    assert receipt == {"card_sent": True, "delivery_uncertain": False, "media_delivered": sent == 2}
+
+
+async def test_untracked_subagent_failures_fall_through(make_controller):
+    ctl = make_controller()
+    await start(ctl)
+
+    def failed(**details):
+        return ctl.on_subagent_event(message_id="om_1", event_type="subagent.complete",
+                                     details={"status": "failed", **details})
+
+    assert not failed()
+    assert all(failed(task_index=i) for i in range(MAX_AGENTS))
+    assert not failed(task_index=MAX_AGENTS) and failed(task_index=0)
+    assert await ctl.on_completed_wait(message_id="om_1")
+
+
+async def test_last_subagent_completes_between_finalize_and_park(make_controller, client):
+    ctl = make_controller()
+    session = await start(ctl)
+    assert ctl.on_subagent_event(message_id="om_1", event_type="subagent.start", details={"task_index": 0})
+    finalize = ctl.pipeline.finalize
+
+    async def finish(*args):
+        sent = await finalize(*args)
+        assert ctl.on_subagent_event(message_id="om_1", event_type="subagent.complete",
+                                      details={"task_index": 0, "summary": "延迟结果"})
+        return sent
+
+    with patch.object(ctl.pipeline, "finalize", finish), patch.object(ctl, "_schedule_refresh") as refresh:
+        assert await ctl.on_completed_wait(message_id="om_1")
+        refresh.assert_called_once_with(session, urgent=True)
+    assert ctl._background["om_1"] is session
+    await ctl._refresh(session)
+    assert "延迟结果" in str(client.of("update_card")[-1]) and not ctl._background
 
 
 @pytest.mark.parametrize("failed", [False, True])

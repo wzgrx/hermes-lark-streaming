@@ -67,6 +67,20 @@ def resolve(injection: Injection, source: str) -> Site:
     raise PatchError(f"{injection.name}: cannot find {wanted} in {injection.file}")
 
 
+def _compile(path: Path, content: str) -> None:
+    try:
+        compile(content, str(path), "exec")
+    except SyntaxError as exc:
+        raise PatchError(f"{path}: source does not compile: {exc}") from exc
+
+
+def _backup_path(path: Path) -> Path:
+    backup = path.with_name(path.name + BACKUP_SUFFIX)
+    if backup.is_symlink() or (backup.exists() and not backup.is_file()):
+        raise PatchError(f"Expected a regular backup file: {backup}")
+    return backup
+
+
 def atomic_write(path: Path, content: str) -> None:
     tmp: Path | None = None
     try:
@@ -75,7 +89,8 @@ def atomic_write(path: Path, content: str) -> None:
         ) as handle:
             tmp = Path(handle.name)
             handle.write(content)
-        shutil.copymode(path, tmp)
+        if path.exists():
+            shutil.copymode(path, tmp)
         os.replace(tmp, path)
     except BaseException:
         if tmp is not None:
@@ -206,9 +221,9 @@ class Engine:
     def _check(self, plan: Plan) -> None:
         for path, text in plan.after.items():
             try:
-                compile(text, str(path), "exec")
-            except SyntaxError as exc:
-                plan.errors.append(f"{path.name}: injected source does not compile: {exc}")
+                _compile(path, text)
+            except PatchError as exc:
+                plan.errors.append(str(exc))
         combined = "\n".join(plan.after.values())
         for injection in self.table:
             expected = 1 if injection.name in plan.included else 0
@@ -252,48 +267,71 @@ class Engine:
         return plan
 
     def uninstall(self) -> list[Path]:
-        before = self._read()
-        after = {path: strip_blocks(text) for path, text in before.items()}
-        for path, text in after.items():
-            compile(text, str(path), "exec")
-        self._publish(before, after)
-        return [p for p in after if after[p] != before[p]]
+        return self._remove(allow_backup=False)
 
     def restore(self) -> list[Path]:
         """Uninstall; only when marker blocks are malformed fall back to the clean backup copy."""
+        return self._remove(allow_backup=True)
+
+    def _remove(self, *, allow_backup: bool) -> list[Path]:
+        before = self._read()
         try:
-            return self.uninstall()
-        except PatchError:
-            restored: list[Path] = []
-            for rel in self.files:
-                path = self.path(rel)
-                backup = path.with_name(path.name + BACKUP_SUFFIX)
-                if not backup.is_file():
-                    raise
-                atomic_write(path, backup.read_text(encoding="utf-8"))
-                restored.append(path)
-            return restored
+            after = {path: strip_blocks(text) for path, text in before.items()}
+        except PatchError as marker_error:
+            if not allow_backup:
+                raise
+            after = {}
+            for path in before:
+                backup = _backup_path(path)
+                try:
+                    text = backup.read_text(encoding="utf-8")
+                except (OSError, UnicodeError) as exc:
+                    raise PatchError(f"{marker_error}: missing or unreadable backup {backup}: {exc}") from exc
+                if not text.strip() or any(_MARKER_RE.match(line.strip()) for line in text.splitlines()):
+                    raise PatchError(f"Empty or marked backup: {backup}") from marker_error
+                after[path] = text
+        for path, text in after.items():
+            _compile(path, text)
+        self._publish(before, after)
+        return [p for p in after if after[p] != before[p]]
 
     def _publish(
         self, before: dict[Path, str], after: dict[Path, str], *, backup: dict[Path, str] | None = None
     ) -> None:
+        originals: dict[Path, str | None] = dict(before)
+        pending: dict[Path, str] = {}
+        for path, content in after.items():
+            if content == before[path]:
+                continue
+            if backup is not None:
+                target = _backup_path(path)
+                clean = backup[path]
+                _compile(path, clean)
+                try:
+                    previous = target.read_text(encoding="utf-8") if target.exists() else None
+                except (OSError, UnicodeError) as exc:
+                    raise PatchError(f"Unreadable backup {target}: {exc}") from exc
+                if previous != clean:
+                    originals[target] = previous
+                    pending[target] = clean
+            pending[path] = content
+
         written: list[Path] = []
         try:
-            for path, content in after.items():
-                if content == before[path]:
-                    continue
-                if backup is not None:
-                    self._write_backup(path, backup[path])
+            for path, content in pending.items():
                 atomic_write(path, content)
                 written.append(path)
-        except BaseException:
+        except BaseException as exc:
+            rollback_errors: list[str] = []
             for path in reversed(written):
-                atomic_write(path, before[path])
+                try:
+                    original = originals[path]
+                    if original is None:
+                        path.unlink()
+                    else:
+                        atomic_write(path, original)
+                except Exception as rb_exc:
+                    rollback_errors.append(f"{path}: {rb_exc!r}")
+            if rollback_errors:
+                exc.add_note("Rollback failures:\n" + "\n".join(rollback_errors))
             raise
-
-    @staticmethod
-    def _write_backup(path: Path, clean: str) -> None:
-        """Keep the last known-clean upstream copy; refreshed from the stripped source on every change."""
-        target = path.with_name(path.name + BACKUP_SUFFIX)
-        if not target.is_file() or target.read_text(encoding="utf-8") != clean:
-            target.write_text(clean, encoding="utf-8")

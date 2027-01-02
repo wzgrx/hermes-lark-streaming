@@ -8,10 +8,13 @@ into the error context, both wait exactly until the provider's reset.
 
 from __future__ import annotations
 
+import math
+import time
+from datetime import datetime
 from typing import Any
 
 
-def nested_reset(error: Any) -> Any:
+def nested_reset(error: Any) -> str | float | None:
     """``error.details.reset_at`` (or ``details.resets_at``) of an OpenAI-SDK-shaped error, else ``None``."""
     body = getattr(error, "body", None)
     if not isinstance(body, dict):
@@ -20,8 +23,28 @@ def nested_reset(error: Any) -> Any:
     details = payload.get("details") if isinstance(payload, dict) else None
     if not isinstance(details, dict):
         return None
-    value = next((details.get(k) for k in ("reset_at", "resets_at") if details.get(k) not in (None, "")), None)
-    return value if isinstance(value, (str, int, float)) and not isinstance(value, bool) else None
+    for key in ("reset_at", "resets_at"):
+        value = details.get(key)
+        if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+            continue
+        try:
+            instant = float(value)
+        except ValueError:
+            if not isinstance(value, str):
+                continue
+            try:
+                instant = datetime.fromisoformat(value.strip()).timestamp()
+            except (ValueError, OSError, OverflowError):
+                continue
+        except OverflowError:
+            continue
+        else:
+            if instant >= 1_000_000_000_000:
+                instant /= 1000
+            value = instant
+        if math.isfinite(instant) and instant > 0 and instant > time.time():
+            return value
+    return None
 
 
 def apply_nested_reset(context: Any, error: Any) -> Any:

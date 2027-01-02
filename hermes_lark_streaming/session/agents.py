@@ -53,6 +53,7 @@ class AgentBook:
 
     def __init__(self) -> None:
         self.records: dict[str, AgentRecord] = {}
+        self.version = 0
 
     @property
     def running(self) -> bool:
@@ -67,7 +68,7 @@ class AgentBook:
         return tuple(r.view(now) for r in rows)
 
     def apply(self, event_type: str, tool_name: str, preview: str, details: dict[str, Any]) -> str | None:
-        """Record one relayed event; returns the batch it belongs to, or None when it carries no identity."""
+        """Return the recorded batch, or None for missing identity or a new child beyond the limit."""
         ident = details.get("subagent_id")
         index = _int(details.get("task_index"))
         batch = _text(details.get("delegation_id"), 64) or "batch"
@@ -98,4 +99,5 @@ class AgentBook:
                 record.elapsed_s = time.monotonic() - record.started
             reason = details.get("failure_reason") if record.status is AgentStatus.FAILED else None
             record.summary = _text(reason or details.get("summary") or preview, 160)
+        self.version += 1
         return record.batch

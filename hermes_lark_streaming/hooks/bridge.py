@@ -7,6 +7,7 @@ lazily so importing this module never pulls in the session or transport layers.
 from __future__ import annotations
 
 import contextlib
+import inspect
 import json
 import logging
 from collections.abc import Awaitable, Callable
@@ -33,8 +34,23 @@ class _DeliveryOptions(_ThreadOptions, total=False):
 
 class _CompletionFlags(TypedDict, total=False):
     partial: bool
-    answer_kept: bool
-    completed: bool
+    answer_kept: bool | None
+    answer_text: str | None
+    runtime_reply: bool
+    error: Any
+    output_capped: bool
+    outcome_out: dict[str, Any]
+
+
+def _supported_kwargs(method: Callable[..., Any], **kwargs: Any) -> dict[str, Any]:
+    """Filter before the call. Retrying a TypeError could send the same card twice."""
+    try:
+        params = inspect.signature(method).parameters
+    except (TypeError, ValueError):
+        return kwargs
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return kwargs
+    return {key: value for key, value in kwargs.items() if key in params}
 
 
 def _controller() -> Any | None:
@@ -250,6 +266,28 @@ def on_message_started(
     )
 
 
+async def _finish_card(
+    ctrl: Any, *, answer: str, is_error: bool, completed: bool | None = True,
+    partial: bool = False, answer_kept: bool | None = None, answer_text: str | None = None,
+    runtime_reply: bool = False, error: Any = None, output_capped: bool = False,
+    outcome_out: dict[str, Any] | None = None, **kwargs: Any,
+) -> bool:
+    # The runner projects an explicit answer_kept=False as runtime_reply.
+    if answer_kept is None:
+        text = (answer_text or answer or "").strip()
+        answer_kept = bool(text and not runtime_reply and text != str(error or "").strip()
+                           and (answer_text or partial or not is_error))
+    options = _supported_kwargs(
+        ctrl.on_completed_wait, **kwargs, answer=answer, is_error=is_error or bool(error),
+        partial=partial, answer_kept=answer_kept, completed=completed is not False,
+        answer_text=answer_text, runtime_reply=runtime_reply, error=error, output_capped=output_capped,
+        outcome_out=outcome_out if outcome_out is not None else {},
+    )
+    if "answer_text" not in options and answer_kept and answer_text and "answer" in options:
+        options["answer"] = answer_text
+    return bool(await ctrl.on_completed_wait(**options))
+
+
 @_safe_async(False)
 async def on_message_completed_wait(
     ctrl: Any,
@@ -264,6 +302,7 @@ async def on_message_completed_wait(
     deliver_all_media: bool = False,
     session_key: str | None = None,
     silent: bool = False,
+    completed: bool | None = True,
     **flags: Unpack[_CompletionFlags],
 ) -> bool:
     """Await card finalisation; True means the card carries the answer and Hermes must not resend it."""
@@ -272,18 +311,9 @@ async def on_message_completed_wait(
         if mid:
             ctrl.on_aborted(message_id=mid)
         return False
-    return bool(
-        await ctrl.on_completed_wait(
-            message_id=mid,
-            answer=answer,
-            is_error=is_error,
-            duration=duration,
-            model=model,
-            tokens=tokens,
-            context=context,
-            deliver_all_media=deliver_all_media,
-            **flags,
-        )
+    return await _finish_card(
+        ctrl, message_id=mid, answer=answer, is_error=is_error, duration=duration, model=model,
+        tokens=tokens, context=context, deliver_all_media=deliver_all_media, completed=completed, **flags,
     )
 
 
@@ -296,11 +326,25 @@ def on_message_needs_text_fallback(ctrl: Any, *, message_id: str, session_key: s
     return bool(message_id and ctrl.consume_text_fallback(message_id))
 
 
+def _legacy_media_directives(result: dict[str, Any], raw: dict[str, Any]) -> str:
+    """Keep directives from either reply without replaying prose or fenced examples."""
+    from ..transport.media import _directive_spans
+
+    directives: dict[str, None] = {}
+    for source in (result, raw):
+        text = source.get("final_response")
+        if isinstance(text, str):
+            for start, end in _directive_spans(text):
+                directives[text[start:end]] = None
+    return "\n".join(directives)
+
+
 @_safe_async(False)
 async def on_queued_followup_boundary(
     ctrl: Any, *, message_id: str | None, result: dict[str, Any], interrupted: bool | None = None,
     answer: str | None = None, silent: bool = False,
     session_key: str | None = None, raw_result: dict[str, Any] | None = None,
+    outcome_out: dict[str, Any] | None = None,
 ) -> bool:
     """Complete the current card before Hermes drains a queued follow-up turn.
 
@@ -315,39 +359,30 @@ async def on_queued_followup_boundary(
     if not isinstance(result, dict) or (bool(result.get("interrupted")) if interrupted is None else interrupted):
         return False
     raw = raw_result if isinstance(raw_result, dict) else {}
-    flags: _CompletionFlags = {}
-    if result.get("partial") or raw.get("partial"):
-        flags["partial"] = True
-    if result.get("answer_kept") or raw.get("answer_kept"):
-        flags["answer_kept"] = True
-    if not result.get("completed", raw.get("completed", True)):
-        flags["completed"] = False
-    failed = bool(result.get("failed"))
-    sent = bool(
-        await ctrl.on_completed_wait(
-            message_id=mid,
-            answer=answer if answer is not None else result.get("final_response") or "",
-            is_error=failed,
-            duration=0.0,
-            model=result.get("model", ""),
-            tokens={
-                "input_tokens": result.get("input_tokens", 0),
-                "output_tokens": result.get("output_tokens", 0),
-            },
-            context={
-                "used_tokens": result.get("last_prompt_tokens", 0),
-                "max_tokens": result.get("context_length", 0),
-            },
-            # The gateway skips the queued send, including its MEDIA scan.
-            deliver_all_media=not failed,
-            **flags,
-        )
+    outcome = outcome_out if outcome_out is not None else {}
+    error = result.get("error") or raw.get("error")
+    failed = bool(result.get("failed") or raw.get("failed"))
+    sent = await _finish_card(
+        ctrl, message_id=mid, answer=answer if answer is not None else result.get("final_response") or "",
+        is_error=failed, duration=0.0, model=result.get("model", ""),
+        tokens={"input_tokens": result.get("input_tokens", 0), "output_tokens": result.get("output_tokens", 0)},
+        context={"used_tokens": result.get("last_prompt_tokens", 0), "max_tokens": result.get("context_length", 0)},
+        partial=bool(result.get("partial") or raw.get("partial")),
+        answer_kept=result.get("answer_kept", raw.get("answer_kept")),
+        completed=result.get("completed", raw.get("completed")) is not False,
+        answer_text=result.get("answer_text") or raw.get("answer_text"),
+        runtime_reply=bool(result.get("runtime_reply") or raw.get("runtime_reply")),
+        output_capped=bool(result.get("output_capped") or raw.get("output_capped")),
+        error=error, outcome_out=outcome, deliver_all_media=not failed,
     )
     if sent:
         result["response_previewed"] = True
         result["already_sent"] = True
-        if answer is None:  # Only the legacy hook suppresses delivery by clearing the result.
-            result["final_response"] = ""
+        result["media_already_delivered"] = not failed and outcome.get("media_delivered") is True
+        if answer is None:  # Legacy Core scans final_response and would resend any remaining prose.
+            result["final_response"] = (
+                "" if result["media_already_delivered"] else _legacy_media_directives(result, raw)
+            )
     elif mid:
         ctrl.consume_text_fallback(mid)
     elif session_key:
@@ -482,23 +517,29 @@ def on_cron_deliver(
     media_files: object = None,
     execution_id: str = "",
     force_document: bool = False,
+    for_failure: bool = False,
+    last_run_at: str | float | None = None,
+    started_at: str | float | None = None,
 ) -> dict[str, object] | bool:
     """Send a cron result as a card; returns a receipt dict (with ``message_id``) on verified delivery.
 
     ``media_files`` (``[(path, is_voice), ...]``) is forwarded because Hermes strips MEDIA tags before this
     hook and skips its own attachment delivery when the hook returns truthy.
     """
-    result: dict[str, object] | bool = ctrl.on_cron_deliver(
-        chat_id=chat_id,
-        content=content,
-        loop=loop,
-        task_name=task_name,
-        run_time=run_time,
-        job_id=job_id,
-        media_files=media_files,
-        execution_id=execution_id,
+    run_time = run_time or str(started_at or last_run_at or "")
+    options = _supported_kwargs(
+        ctrl.on_cron_deliver, chat_id=chat_id, content=content, loop=loop, task_name=task_name,
+        run_time=run_time, job_id=job_id, media_files=media_files, execution_id=execution_id,
+        for_failure=for_failure, last_run_at=last_run_at, started_at=started_at,
         **({"force_document": True} if force_document else {}),
     )
+    if for_failure and "for_failure" not in options:
+        # Older controllers key solely on execution_id or (job_id, run_time).
+        if execution_id and "execution_id" in options:
+            options["execution_id"] = execution_id + ":failure"
+        elif job_id and run_time and "job_id" in options:
+            options["job_id"] = job_id + ":failure"
+    result: dict[str, object] | bool = ctrl.on_cron_deliver(**options)
     return result
 
 

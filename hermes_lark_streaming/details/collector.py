@@ -14,7 +14,7 @@ from .accounts import current_provider_settings, current_provider_snapshot, prov
 from .config import DetailsConfig, env_secret, hermes_home
 from .history import HistorySummary
 from .host import HostSampler
-from .pool import pool_status
+from .pool import pool_resets
 from .sections import Source, build_sections
 
 _MAX_PROVIDERS = 8
@@ -29,16 +29,17 @@ def with_pool_windows(accounts: dict[str, Any], home: Path | None = None) -> dic
         isinstance(r, dict) and r.get("reason") == "runtime_key_no_quota" for r in rows
     ):
         return accounts
-    bench = next((info for _, info in pool_status(home or hermes_home(), "opendesign", []) if info), None)
-    if bench is None or not bench[1] or bench[0] is None:
+    resets = pool_resets(home or hermes_home(), "opendesign", rows)
+    if not resets:
         return accounts
-    reset = datetime.fromtimestamp(bench[0], UTC).isoformat()
-    window = {"name": "rolling", "used_percent": 100.0, "reset_at": reset, "source": "pool"}
-    patched = [
-        {**r, "status": "ok", "windows": [window], "reason": "plan_exhausted"}
-        if isinstance(r, dict) and r.get("reason") == "runtime_key_no_quota" else r
-        for r in rows
-    ]
+    patched = rows.copy()
+    for i, until in resets.items():
+        row = rows[i]
+        if row.get("reason") != "runtime_key_no_quota":
+            continue
+        reset = datetime.fromtimestamp(until, UTC).isoformat()
+        window = {"name": "rolling", "used_percent": 100.0, "reset_at": reset, "source": "pool"}
+        patched[i] = {**row, "status": "ok", "windows": [window], "reason": "plan_exhausted"}
     return {**accounts, "accounts": patched}
 
 

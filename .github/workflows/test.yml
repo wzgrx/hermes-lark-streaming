@@ -31,7 +31,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: NousResearch/hermes-official-plugins
-          ref: 5704038b05eb6ff476036b2eef03c02aed6a91c6
+          ref: d03e252e8e5a3f6d0ab5816e1023a74f5b91f2e5
           path: _hermes-official-plugins
           fetch-depth: 1
 
@@ -82,7 +82,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: NousResearch/hermes-official-plugins
-          ref: 5704038b05eb6ff476036b2eef03c02aed6a91c6
+          ref: d03e252e8e5a3f6d0ab5816e1023a74f5b91f2e5
           path: _hermes-official-plugins
           fetch-depth: 1
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -126,22 +127,77 @@ def test_uncompilable_result_is_rejected(tree: Path) -> None:
     assert snapshot(tree) == before
 
 
-def test_write_failure_rolls_back_every_file(tree: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("restore", [False, True])
+def test_write_failure_rolls_back_every_file(tree: Path, monkeypatch: pytest.MonkeyPatch, restore: bool) -> None:
+    eng = Engine(tree, TABLE)
+    if restore:
+        eng.install()
+        (tree / "pkg/a.py").write_text("# HERMES_LARK_ALPHA_BEGIN\n")
     real = engine_module.atomic_write
-    calls: list[Path] = []
 
     def flaky(path: Path, content: str) -> None:
-        calls.append(path)
-        if len(calls) == 2:
+        if path.name == "b.py":
             raise OSError("disk full")
         real(path, content)
 
     monkeypatch.setattr(engine_module, "atomic_write", flaky)
-    before = {k: v for k, v in snapshot(tree).items()}
+    before = snapshot(tree)
     with pytest.raises(OSError, match="disk full"):
+        if restore:
+            eng.restore()
+        else:
+            eng.install()
+    assert snapshot(tree) == before
+
+
+def test_backup_rollback_failure_preserves_publish_error(tree: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    before = snapshot(tree)
+    backup = tree / f"pkg/c.py{BACKUP_SUFFIX}"
+    backup.write_text("# old backup\n")
+    real = engine_module.atomic_write
+    failure = OSError("disk full")
+
+    def flaky(path: Path, content: str) -> None:
+        if path.name == "c.py":
+            raise failure
+        if path == backup and content == "# old backup\n":
+            raise OSError("backup locked")
+        real(path, content)
+
+    monkeypatch.setattr(engine_module, "atomic_write", flaky)
+    with pytest.raises(OSError) as caught:
         Engine(tree, TABLE).install()
-    monkeypatch.setattr(engine_module, "atomic_write", real)
-    assert {k: v for k, v in snapshot(tree).items() if not k.endswith(BACKUP_SUFFIX)} == before
+    assert caught.value is failure
+    assert any(str(backup) in note and "backup locked" in note for note in failure.__notes__)
+    assert snapshot(tree) == {**before, str(backup.relative_to(tree)): C}
+
+
+def test_install_checks_all_backup_paths_before_writing(tree: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tree / f"pkg/c.py{BACKUP_SUFFIX}").mkdir()
+    write = Mock()
+    monkeypatch.setattr(engine_module, "atomic_write", write)
+    with pytest.raises(PatchError, match=r"c\.py"):
+        Engine(tree, TABLE).install()
+    write.assert_not_called()
+
+
+@pytest.mark.parametrize("bad", [None, "", "if True\n", "# HERMES_LARK_OPT_BEGIN\n"])
+def test_restore_preflights_all_backups(tree: Path, monkeypatch: pytest.MonkeyPatch, bad: str | None) -> None:
+    eng = Engine(tree, TABLE)
+    eng.install()
+    (tree / "pkg/a.py").write_text("# HERMES_LARK_ALPHA_BEGIN\n")
+    backup = tree / f"pkg/c.py{BACKUP_SUFFIX}"
+    if bad is None:
+        backup.unlink()
+    else:
+        backup.write_text(bad)
+    before = snapshot(tree)
+    write = Mock()
+    monkeypatch.setattr(engine_module, "atomic_write", write)
+    with pytest.raises(PatchError, match=r"c\.py"):
+        eng.restore()
+    write.assert_not_called()
+    assert snapshot(tree) == before
 
 
 def test_backup_holds_clean_source_and_refreshes(tree: Path) -> None:

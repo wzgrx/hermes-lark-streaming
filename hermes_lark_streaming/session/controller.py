@@ -488,12 +488,15 @@ class Controller:
         self, *, message_id: str | None, answer: str = "", is_error: bool = False,
         duration: float = 0.0, model: str = "",
         tokens: dict[str, Any] | None = None, context: dict[str, Any] | None = None, deliver_all_media: bool = False,
-        partial: bool = False, answer_kept: bool = False, completed: bool = True,
+        partial: bool = False, answer_kept: bool | None = None, completed: bool | None = True,
+        answer_text: str | None = None, runtime_reply: bool = False, error: str | None = None,
+        output_capped: bool = False, outcome_out: dict[str, Any] | None = None,
     ) -> bool:
         return await self._completion.on_completed_wait(
             message_id=message_id, answer=answer, is_error=is_error, duration=duration, model=model, tokens=tokens,
             context=context, deliver_all_media=deliver_all_media, partial=partial, answer_kept=answer_kept,
-            completed=completed,
+            completed=completed, answer_text=answer_text, runtime_reply=runtime_reply, error=error,
+            output_capped=output_capped, outcome_out=outcome_out,
         )
 
     async def _finish(self, session: Session, phase: Phase) -> bool:
@@ -505,7 +508,7 @@ class Controller:
     async def _finish_after_creation(self, session: Session, phase: Phase) -> bool:
         return await self._completion._finish_after_creation(session, phase)
 
-    async def _deliver_media(self, session: Session, answer: str, *, gateway_delivers: bool) -> int:
+    async def _deliver_media(self, session: Session, answer: str, *, gateway_delivers: bool) -> bool:
         return await self._completion._deliver_media(session, answer, gateway_delivers=gateway_delivers)
 
     def defer_background_review(self, *, message_id: str, text: str, sender: Callable[[str], Any]) -> bool:

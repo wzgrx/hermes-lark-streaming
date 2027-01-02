@@ -67,11 +67,15 @@ class CompletionRunner:
         self, *, message_id: str | None, answer: str = "", is_error: bool = False,
         duration: float = 0.0, model: str = "",
         tokens: dict[str, Any] | None = None, context: dict[str, Any] | None = None, deliver_all_media: bool = False,
-        partial: bool = False, answer_kept: bool = False, completed: bool = True,
+        partial: bool = False, answer_kept: bool | None = None, completed: bool | None = True,
+        answer_text: str | None = None, runtime_reply: bool = False, error: str | None = None,
+        output_capped: bool = False, outcome_out: dict[str, Any] | None = None,
     ) -> bool:
-        """Finish the card and report whether it was delivered (the gateway then skips its own send)."""
+        """Return whether to suppress replay. The receipt distinguishes delivery from uncertainty."""
         from .controller import extract_media_paths
 
+        if outcome_out is not None:
+            outcome_out.update(card_sent=False, delivery_uncertain=False, media_delivered=False)
         if not self.ctl.enabled or not isinstance(message_id, str) or not message_id:
             return False
         with self.ctl._registry.lock:
@@ -88,7 +92,10 @@ class CompletionRunner:
                      session.state.value, is_error)
         creation_ready = await self.ctl._wait_creation(session)
         if not creation_ready or not session.has_card or session.ledger_unavailable:
-            held = session.ledger_unavailable or session.delivery_status is DeliveryStatus.UNKNOWN
+            unknown = session.delivery_status is DeliveryStatus.UNKNOWN
+            if outcome_out is not None:
+                outcome_out["delivery_uncertain"] = unknown
+            held = session.ledger_unavailable or unknown
             if session.ledger_unavailable:
                 await self.ctl.pipeline.notify_ledger_unavailable(session)
             elif not session.has_card and not held:
@@ -99,26 +106,36 @@ class CompletionRunner:
         # A FAILED session (writes kept failing mid-turn) still owns a visible card: one terminal update
         # usually lands and carries the whole answer; only if it does not does Hermes send text.
 
-        phase = Phase.DONE
-        if is_error:
-            phase = Phase.FAILED
-            # a one-line Chinese reason on top, Hermes' long (English) error text folded underneath
-            with session.lock:
-                session.add_error(self.ctl._failure_summary(session), strip_reasoning_tags(answer or ""))
-        elif answer:
-            final = strip_reasoning_tags(answer)
-            if final:
-                with session.lock:
-                    if completed and not partial:
-                        session.reconcile_final_answer(final)
-                    elif not session.answers:
-                        session.add_answer(final)
-                    elif answer_kept:
-                        session.reconcile_final_answer(final)
-        if not is_error and (partial or not completed):
-            phase = Phase.STOPPED
-            with session.lock:
-                note = "回答已中断,已保留部分内容。" if answer_kept or session.answers else "回答已中断。"
+        # Silent turns are handled by the bridge before completion.
+        error = (error or "").strip()
+        failed = is_error or bool(error)
+        stopped = partial or completed is False or output_capped
+        phase = Phase.FAILED if failed else Phase.STOPPED if stopped else Phase.DONE
+        reply = strip_reasoning_tags(answer or "")
+        body = strip_reasoning_tags(answer_text or "")
+        # Core sometimes includes the model text before a separate runtime notice.
+        notice = reply.strip() if runtime_reply and reply != body else ""
+        if body and reply.startswith(body + "\n\n"):
+            notice = reply.removeprefix(body).strip()
+        if answer_kept is None and partial and not runtime_reply:
+            answer_kept = bool(reply.strip()) and reply.strip() != error
+        with session.lock:
+            if body.strip():
+                session.reconcile_final_answer(body)
+                if "MEDIA:" in body.upper():
+                    session.raw_answer.append("\n" + body)
+            elif not runtime_reply and (phase is Phase.DONE or answer_kept):
+                session.reconcile_final_answer(reply)
+            elif not failed and not runtime_reply and not session.answers and answer_kept is None and reply:
+                session.add_answer(reply)
+
+            if notice:
+                session.add_note(notice)
+            if failed:
+                detail = error or (reply if not (body or runtime_reply or answer_kept) else "")
+                session.add_error(self.ctl._failure_summary(session), strip_reasoning_tags(detail))
+            elif stopped and not notice:
+                note = "回答已中断,已保留部分内容。" if session.answers else "回答已中断。"
                 if not any(entry.text == note for entry in session.timeline):
                     session.add_note(note)
         session.elapsed_s = duration if duration > 0 else None
@@ -128,8 +145,11 @@ class CompletionRunner:
             session.outputs = tuple(Path(p).name for p in paths)
         sent = await self._finish(session, phase, fallback_id=message_id)
         unknown = session.delivery_status is DeliveryStatus.UNKNOWN
-        if (sent or unknown) and not is_error:
-            await self.ctl._deliver_media(session, answer, gateway_delivers=not deliver_all_media)
+        media_ok = not session.outputs
+        if (sent or unknown) and not failed:
+            media_ok = await self.ctl._deliver_media(session, answer, gateway_delivers=not deliver_all_media)
+        if outcome_out is not None:
+            outcome_out.update(card_sent=bool(sent), delivery_uncertain=unknown, media_delivered=bool(media_ok))
         return sent or unknown or session.ledger_unavailable
 
     async def _finish(self, session: Session, phase: Phase, *, fallback_id: str | None = None) -> bool:
@@ -144,6 +164,8 @@ class CompletionRunner:
                 session.telemetry.snapshot, chat_id=session.chat_id, provider=provider, terminal=True,
             ) if session.telemetry is not None else ()
             async with session.handoff_lock:
+                with session.lock:
+                    agent_version = session.agents.version
                 delivered = await self.ctl.pipeline.finalize(session, phase)
             return delivered
         finally:
@@ -155,9 +177,15 @@ class CompletionRunner:
             ):
                 # Dropping the session clears the synthetic id needed to register fallback.
                 self.ctl._need_text_fallback(session, fallback_id)
-            self.ctl._drop(session)
-            if delivered and session.agents.running:
-                self.ctl._registry.park(session)
+            with self.ctl._registry.lock:
+                self.ctl._drop(session)
+                if delivered:
+                    # Even the last child may have finished after the terminal snapshot.
+                    changed = session.agents.version != agent_version
+                    if changed or session.agents.running:
+                        self.ctl._registry.park(session)
+                    if changed:
+                        self.ctl._schedule_refresh(session, urgent=True)
 
     def _finish_later(self, session: Session, phase: Phase) -> None:
         if self._claim_finalizing(session):
@@ -177,28 +205,30 @@ class CompletionRunner:
         session.final_footer = self.ctl._footer_for(session, "", None)
         return await self.ctl._finish(session, phase)
 
-    async def _deliver_media(self, session: Session, answer: str, *, gateway_delivers: bool) -> int:
-        """Send ``MEDIA:`` attachments the gateway cannot see (best effort, never affects the card)."""
+    async def _deliver_media(self, session: Session, answer: str, *, gateway_delivers: bool) -> bool:
+        """Report whether every attachment assigned to the plugin was delivered."""
         from .controller import deliver_media_files, media_paths_to_deliver
 
         route = session.reply_route
         if route.thread_id and not route.message_id:
-            return 0
+            return False
         try:
             paths = media_paths_to_deliver(
                 streamed=session.raw_text(), gateway_text=answer, gateway_delivers=gateway_delivers,
             )
             if not paths:
-                return 0
+                return True
             client = await self.ctl._client_for(session.chat_id)
             if route.reply_in_thread:
-                return await deliver_media_files(
+                sent = await deliver_media_files(
                     client, session.chat_id, paths, reply_to=route.message_id, reply_in_thread=True,
                 )
-            return await deliver_media_files(client, session.chat_id, paths, reply_to=route.message_id)
+            else:
+                sent = await deliver_media_files(client, session.chat_id, paths, reply_to=route.message_id)
+            return sent == len(paths)
         except Exception:
             _logger.warning("media delivery failed: msg=%s", session.message_id[:12], exc_info=True)
-            return 0
+            return False
 
     def on_aborted(self, *, message_id: str) -> None:
         if not self.ctl.enabled:

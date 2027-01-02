@@ -1,10 +1,23 @@
 from __future__ import annotations
 
 import asyncio
+import json
 
 import pytest
 
 from hermes_lark_streaming.transport.channel import CardChannel
+from hermes_lark_streaming.transport.client import _card_dumps
+from hermes_lark_streaming.transport.errors import FeishuAPIError
+from hermes_lark_streaming.transport.limits import encode_card_json, inspect_card
+
+
+def test_card_payload_matches_compact_byte_count_near_limit() -> None:
+    card = {"tag": "markdown", "element_id": "answer", "content": "中"}
+    card["content"] += "x" * (27_996 - inspect_card(card).json_bytes)
+    assert len(json.dumps(card, ensure_ascii=False).encode("utf-8")) == 28_001
+    payload = _card_dumps(card)
+    assert payload == encode_card_json(card)
+    assert len(payload.encode("utf-8")) == inspect_card(card).json_bytes == 27_996
 
 
 @pytest.mark.asyncio
@@ -23,9 +36,10 @@ async def test_write_allocates_increasing_sequence_and_commits_on_success() -> N
 
 
 @pytest.mark.asyncio
-async def test_feishu_rejection_keeps_the_sequence_but_an_unknown_outcome_spends_it() -> None:
-    from hermes_lark_streaming.transport.errors import FeishuAPIError
-
+@pytest.mark.parametrize(
+    "unknown", [TimeoutError(), FeishuAPIError("gateway timeout", 2200), FeishuAPIError("unknown")]
+)
+async def test_rejection_reuses_sequence_but_unknown_outcome_spends_it(unknown: Exception) -> None:
     channel = CardChannel("c", sequence=5)
     seen: list[int] = []
 
@@ -33,17 +47,17 @@ async def test_feishu_rejection_keeps_the_sequence_but_an_unknown_outcome_spends
         seen.append(seq)
         raise FeishuAPIError("bad request", 99991)  # the server answered: nothing was committed
 
-    async def timed_out(seq: int) -> None:
+    async def ambiguous(seq: int) -> None:
         seen.append(seq)
-        raise TimeoutError  # may have landed after Feishu committed it
+        raise unknown
 
     async def fine(seq: int) -> None:
         seen.append(seq)
 
     with pytest.raises(FeishuAPIError):
         await channel.write(rejected)
-    with pytest.raises(TimeoutError):
-        await channel.write(timed_out)
+    with pytest.raises(type(unknown)):
+        await channel.write(ambiguous)
     await channel.write(fine)
     assert seen == [6, 6, 7]  # 6 reused after a rejection, 7 after the ambiguous attempt spent 6
     assert channel.sequence == 7

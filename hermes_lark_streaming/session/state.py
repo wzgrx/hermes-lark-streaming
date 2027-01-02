@@ -10,12 +10,13 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
-from ..card.model import Block, BlockKind, Footer, Phase, Section, TodoItem, TurnView
+from ..card.model import Block, BlockKind, Footer, Phase, Section, StepStatus, TodoItem, TurnView
 from ..transport.channel import CardChannel
 from ..transport.flush import Flusher
 from ..transport.guard import UnavailableGuard
 from ..transport.images import ImageResolver
 from ..transport.ledger import DeliveryStatus
+from ..transport.media import strip_media_directives
 from ..transport.reply_route import ReplyRoute, is_thread_id, normalize_reply_route
 from .agents import AgentBook
 from .tools import ToolTracker
@@ -53,6 +54,7 @@ class Entry:
     label: str = ""  # NOTE blocks only
     notice: bool = False  # NOTE blocks only: a Hermes notice folded into the card
     batch: str = ""  # AGENTS blocks only: the delegate_task batch shown in this panel
+    answer_index: int | None = None  # ANSWER blocks only: stable across notices and card splits
 
 
 @dataclass(eq=False)
@@ -83,7 +85,9 @@ class Session:
     answers: list[str] = field(default_factory=list)
     raw_answer: list[str] = field(default_factory=list)  # un-stripped deltas: MEDIA: directives live here
     last_was_answer: bool = False
+    _reconcilable_answer: Entry | None = None
     timeline: list[Entry] = field(default_factory=list)
+    _block_serial: int = field(default=0, init=False)
     blocks_offset: int = 0  # timeline entries already shown on earlier (sealed) cards
     notices: list[str] = field(default_factory=list)
     folded_at: float = 0.0  # monotonic time a mid-turn message was last folded in (its busy ack is redundant)
@@ -125,6 +129,7 @@ class Session:
     delivery_key: str = ""
     delivery_generation: int = 0
     delivery_status: DeliveryStatus = DeliveryStatus.NOT_SENT
+    prior_seal_uncertain: bool = False
     delivery_notice_sent: bool = False
     ledger_unavailable: bool = False
     pending_split: str = ""  # "clarify" | "approval": seal after the interactive tool returns
@@ -155,12 +160,18 @@ class Session:
     def raw_text(self) -> str:
         return "".join(self.raw_answer)
 
+    def _block_key(self) -> str:
+        # A failed handoff can remove a marker from the middle of the timeline.
+        serial = max(self._block_serial, len(self.timeline))
+        self._block_serial = serial + 1
+        return f"b{serial}"
+
     def _entry(self, kind: BlockKind) -> Entry:
         """The open entry of ``kind`` at the end of the timeline, or a new one (closing the previous)."""
         if self.timeline and self.timeline[-1].kind is kind and self.timeline[-1].ended is None:
             return self.timeline[-1]
         self.close_entry()
-        entry = Entry(kind, f"b{len(self.timeline)}")
+        entry = Entry(kind, self._block_key())
         self.timeline.append(entry)
         return entry
 
@@ -170,24 +181,37 @@ class Session:
 
     def add_answer(self, text: str) -> None:
         """Append to the open answer segment, or start a new one after a tool/thought."""
-        if self.answers and self.last_was_answer:
-            self.answers[-1] += text
-        else:
-            self.answers.append(text)
+        entry = self._entry(BlockKind.ANSWER)
+        if entry.answer_index is None:
+            entry.answer_index = len(self.answers)
+            self.answers.append("")
+        entry.text += text
+        self.answers[entry.answer_index] = entry.text
         self.last_was_answer = True
-        self._entry(BlockKind.ANSWER).text += text
+        self._reconcilable_answer = entry
 
     def reconcile_final_answer(self, text: str) -> bool:
-        """Apply the final text to the trailing answer, preserving earlier segments."""
+        """A trailing notice does not start a new answer. Tools, thoughts, and notes still do."""
         if not text:
             return False
-        if self.answers and self.timeline and self.timeline[-1].kind is BlockKind.ANSWER:
-            if self.answers[-1] != text:
-                self.answers[-1] = text
-                self.timeline[-1].text = text
-        else:
-            self.add_answer(text)
+        target = self._reconcilable_answer
+        if (
+            target is not None
+            and target.answer_index is not None
+            and target in self.timeline[self.blocks_offset:]
+        ):
+            self.answers[target.answer_index] = target.text = text
+            return True
+        self.add_answer(text)
         return True
+
+    def clean_answers(self) -> None:
+        """Synchronize card blocks with the resolved answers, leaving raw attachment deltas intact."""
+        for index, answer in enumerate(self.answers):
+            self.answers[index] = strip_media_directives(answer)
+        for entry in self.timeline:
+            if entry.answer_index is not None:
+                entry.text = self.answers[entry.answer_index]
 
     @property
     def reply_route(self) -> ReplyRoute:
@@ -210,36 +234,40 @@ class Session:
         """The message the card replies to; a synthetic turn has none and posts into the chat."""
         return self.reply_route.message_id
 
-    def add_note(self, text: str, label: str = "") -> None:
+    def add_note(self, text: str, label: str = "") -> Entry:
         """A note in the timeline: a user message folded into the running turn, or (with ``label``) why a
         Hermes-generated turn exists. Its own closed block; the next answer starts fresh."""
         self.close_entry()
-        entry = Entry(BlockKind.NOTE, f"b{len(self.timeline)}")
+        entry = Entry(BlockKind.NOTE, self._block_key())
         entry.text, entry.label, entry.ended = text, label, time.monotonic()
         self.timeline.append(entry)
         self.last_was_answer = False
+        self._reconcilable_answer = None
+        return entry
 
     def add_job(self, job_id: str, description: str, command: str) -> None:
         """A background job the agent started detached: it outlives the turn, so the card names it."""
         self.close_entry()
-        entry = Entry(BlockKind.JOB, f"b{len(self.timeline)}", label=description, batch=job_id)
+        entry = Entry(BlockKind.JOB, self._block_key(), label=description, batch=job_id)
         entry.text, entry.ended = command, time.monotonic()
         self.timeline.append(entry)
         self.last_was_answer = False
+        self._reconcilable_answer = None
 
     def add_error(self, summary: str, detail: str) -> None:
         """Why the turn failed, in a line, with Hermes' raw error text folded underneath."""
         self.close_entry()
-        entry = Entry(BlockKind.ERROR, f"b{len(self.timeline)}", label=summary)
+        entry = Entry(BlockKind.ERROR, self._block_key(), label=summary)
         entry.text, entry.ended = detail, time.monotonic()
         self.timeline.append(entry)
         self.last_was_answer = False
+        self._reconcilable_answer = None
 
     def add_notice(self, text: str) -> Entry:
         """A notice Hermes sent to the chat while this card runs (busy ack, memory recall, process receipt),
         kept in the timeline instead of a separate message. Returned so a later edit can rewrite it."""
         self.close_entry()
-        entry = Entry(BlockKind.NOTE, f"b{len(self.timeline)}", notice=True)
+        entry = Entry(BlockKind.NOTE, self._block_key(), notice=True)
         entry.text, entry.ended = text, time.monotonic()
         self.timeline.append(entry)
         self.last_was_answer = False
@@ -252,10 +280,11 @@ class Session:
             return False
         if not any(e.kind is BlockKind.AGENTS and e.batch == batch for e in self.timeline):
             self.close_entry()
-            entry = Entry(BlockKind.AGENTS, f"b{len(self.timeline)}")
+            entry = Entry(BlockKind.AGENTS, self._block_key())
             entry.batch, entry.ended = batch, time.monotonic()
             self.timeline.append(entry)
             self.last_was_answer = False
+            self._reconcilable_answer = None
         return True
 
     def add_agents_snapshot(self, book: AgentBook, batch: str) -> None:
@@ -264,22 +293,57 @@ class Session:
             if record.batch == batch:
                 self.agents.records[key] = record
         self.close_entry()
-        entry = Entry(BlockKind.AGENTS, f"b{len(self.timeline)}")
+        entry = Entry(BlockKind.AGENTS, self._block_key())
         entry.batch, entry.ended = batch, time.monotonic()
         self.timeline.append(entry)
         self.last_was_answer = False
+        self._reconcilable_answer = None
 
     def add_thought(self, text: str) -> None:
         self.thoughts += text
         self.last_was_answer = False
+        self._reconcilable_answer = None
         self._entry(BlockKind.THOUGHT).text += text
 
     def add_tool(self, record_id: int) -> None:
         """Place a tool record in the timeline once; consecutive tools share one block."""
         self.last_was_answer = False
+        self._reconcilable_answer = None
         if any(record_id in e.tool_ids for e in self.timeline[self.blocks_offset:]):
             return
         self._entry(BlockKind.TOOLS).tool_ids.append(record_id)
+
+    def _previous_tool_ids(self) -> set[int]:
+        return {i for entry in self.timeline[:self.blocks_offset] for i in entry.tool_ids}
+
+    def restore_pending(self, start: int, boundary: int, keys: set[str], marker: Entry | None) -> None:
+        """Partition only the frozen card. Keep concurrent entries after the marker and backlog."""
+        frozen = self.timeline[start:boundary]
+        confirmed = [e for e in frozen if e.key not in keys]
+        pending = [e for e in frozen if e.key in keys]
+        self.blocks_offset = start + len(confirmed)
+        self.timeline[start:boundary] = confirmed + pending
+        if marker is not None:
+            self.timeline.remove(marker)
+            self.timeline.insert(self.blocks_offset, marker)
+
+        # Keep answer indices and the text slices in the same order as the partitioned timeline.
+        answers = [e for e in confirmed + pending if e.answer_index is not None]
+        for index, entry in enumerate(answers, self.answers_offset - len(answers)):
+            entry.answer_index = index
+            self.answers[index] = entry.text
+        self.answers_offset -= sum(e.answer_index is not None for e in pending)
+        self.thoughts = "".join(e.text for e in self.timeline if e.kind is BlockKind.THOUGHT)
+        self.thoughts_offset -= sum(len(e.text) for e in pending if e.kind is BlockKind.THOUGHT)
+
+        # A tool can finish during the seal and appear again among the concurrent entries.
+        moved = {i for e in pending for i in e.tool_ids}
+        for entry in self.timeline[boundary + int(marker is not None):]:
+            if entry.tool_ids:
+                entry.tool_ids = [i for i in entry.tool_ids if i not in moved]
+        previous = self._previous_tool_ids()
+        self.steps_offset = len(previous)
+        self.steps_offset_failed = sum(s.status is StepStatus.FAILED for s in self.tracker.steps_for(list(previous)))
 
     def blocks(self, *, finished: bool) -> tuple[Block, ...]:
         now = time.monotonic()
@@ -309,9 +373,14 @@ class Session:
 
     def view(self, phase: Phase, *, continued: bool = False, finished: bool = False) -> TurnView:
         """Snapshot for the renderer: only what the *current* card owns."""
-        steps = self.tracker.steps()
-        # tracker.count includes archived steps; ``steps_offset`` indexes live records only.
-        shown = steps[max(0, self.steps_offset - self.tracker.archived):]
+        if self.steps_offset:
+            # Confirmed tools can be interleaved with pending ones in tracker order.
+            previous = self._previous_tool_ids()
+            shown = self.tracker.steps_for([
+                i for e in self.timeline[self.blocks_offset:] for i in e.tool_ids if i not in previous
+            ])
+        else:
+            shown = self.tracker.steps()
         footer = self.final_footer if finished and self.final_footer is not None else _live_footer(self)
         return TurnView(
             phase=phase,

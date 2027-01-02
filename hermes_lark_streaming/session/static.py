@@ -24,19 +24,29 @@ class StaticDelivery:
     async def cron(
         self, chat_id: str, content: str, *, task_name: str = "", run_time: str = "", job_id: str = "",
         media_files: object = None, text_size: str = "normal_v2", execution_id: str = "",
+        for_failure: bool = False, run_at: str | int | float | None = None,
     ) -> str:
         client = await self._client_for(chat_id)
         # Hermes strips MEDIA tags into media_files before calling the hook, and a True return skips its own
         # attachment delivery, so the attachments are sent here.
         paths = hook_media_paths(media_files)
+        if not run_time and run_at is not None:
+            run_time = str(run_at)
         card = render_cron(strip_media_directives(content) if paths else content, task_name=task_name,
                            run_time=run_time, text_size=text_size)
-        # One Hermes execution (or one scheduled occurrence) is one card; a prior unknown result is held, not resent.
+        # Older hooks append the suffix even when Hermes supplied no execution id.
+        execution_id = (execution_id or "").strip()
+        failure = for_failure or execution_id.endswith(":failure")
+        execution_id = execution_id.removesuffix(":failure").strip()
+        suffix = ":failure" if failure else ""
         if execution_id:
-            key = f"cron:exec:{execution_id}:{chat_id}"
+            key = f"cron:exec:{execution_id}{suffix}:{chat_id}"
+        elif (job_id or "").strip() and (run_time or "").strip():
+            key = f"cron:{job_id}:{run_time}:{chat_id}{suffix}"
         else:
-            key = f"cron:{job_id}:{run_time}:{chat_id}" if job_id and run_time else ""
-        request_uuid: str | None = None
+            # Names and content can repeat across independent runs.
+            key = ""
+        entry = None
         if key:
             entry, should_send = await self._ledger.aclaim_send(key, "cron.card")
             if not should_send:
@@ -44,9 +54,11 @@ class StaticDelivery:
                     await self._media(client, chat_id, paths, entry.message_id, key)
                     return entry.message_id
                 raise CronDeliveryOutcomeUnknown("prior cron card outcome remains unknown")
-            request_uuid = entry.request_uuid
         try:
-            message_id = await client.send_card(chat_id, card, request_uuid=request_uuid)
+            if entry is None:
+                message_id = await client.send_card(chat_id, card)
+            else:
+                message_id = await client.send_card(chat_id, card, request_uuid=entry.request_uuid)
         except FeishuAPIError as exc:
             if key:
                 await self._ledger.afailed(key, classify_delivery_failure(exc), error_code=exc.code)

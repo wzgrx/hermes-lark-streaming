@@ -28,20 +28,23 @@ class BackgroundCoordinator:
 
         if not self.ctl.enabled or not message_id or event_type not in SUBAGENT_EVENTS:
             return False
-        session = self.ctl._sessions.get(message_id)
-        parked = False
-        if session is None or session.state.terminal:
-            session, parked = self.ctl._background.get(message_id), True
-        if session is None:
-            return False
-        session.touched = time.monotonic()
-        with session.lock:
-            changed = session.record_subagent(event_type, tool_name, preview, details or {})
-        if changed and parked:
+        # Serialize lookup and recording with the finalizer's drop/park transition.
+        with self.ctl._registry.lock:
+            session = self.ctl._sessions.get(message_id)
+            parked = session is None or (session.state.terminal and not session.finalizing)
+            if parked:
+                session = self.ctl._background.get(message_id)
+            if session is None:
+                return False
+            with session.lock:
+                if not session.record_subagent(event_type, tool_name, preview, details or {}):
+                    return False  # let Hermes deliver the untracked child's failure notice
+                session.touched = time.monotonic()
+        if parked:
             urgent = event_type == "subagent.complete"
             with contextlib.suppress(RuntimeError):  # loop closed during shutdown
                 session.loop.call_soon_threadsafe(self.ctl._schedule_refresh, session, urgent)
-        elif changed:
+        elif not session.finalizing:
             self.ctl._wake(session)
         return True  # ours: Hermes' own subagent progress bubbles would duplicate the panel
 

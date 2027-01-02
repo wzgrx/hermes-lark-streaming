@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import importlib
 import logging
+import os
 from collections.abc import Callable
 from contextvars import copy_context
 from typing import Any
@@ -39,6 +40,13 @@ TELEMETRY_HOOKS = (
 )
 _SESSION_VARS = {"HERMES_SESSION_KEY", "approval_session_key"}
 _logger = logging.getLogger("hermes_lark_streaming")
+
+
+def is_host_isolated(ctx: object | None = None) -> bool:
+    """Detect the plugin host without importing Hermes or changing gateway process state."""
+    return os.environ.get("HERMES_PLUGIN_HOST_PROCESS") == "1" or any(
+        cls.__name__ == "RemotePluginContext" for cls in type(ctx).__mro__
+    )
 
 
 class NativeStreamingRenderer:
@@ -69,8 +77,8 @@ class NativeStreamingRenderer:
         return bool(await self._controller().on_completed_wait(**payload))
 
 
-class HermesObserverBridge:
-    """Count native events and notify the active controller of stops and approval outcomes."""
+class _MetricsObserver:
+    """Process-local counters that require no gateway session."""
 
     @staticmethod
     def on_stream_start(**payload: Any) -> None:
@@ -104,14 +112,6 @@ class HermesObserverBridge:
     @staticmethod
     def agent_loop_stopped(**payload: Any) -> None:
         metrics.increment("hermes.agent.stopped")
-        try:
-            ctrl = _controller()
-            if ctrl is not None:
-                ctrl.on_loop_stopped(
-                    session_key=payload.get("session_key") or session_key(), reason=str(payload.get("reason") or "")
-                )
-        except Exception:
-            _logger.debug("agent stop observer failed")
 
     @staticmethod
     def pre_approval_request(**payload: Any) -> None:
@@ -123,6 +123,26 @@ class HermesObserverBridge:
         choice = str(payload.get("choice") or "").strip().lower()
         if choice in {"timeout", "deny"}:
             metrics.increment(f"hermes.approval.{choice}")
+
+
+class HermesObserverBridge(_MetricsObserver):
+    """In the gateway, also notify the active controller of stops and approval outcomes."""
+
+    @staticmethod
+    def agent_loop_stopped(**payload: Any) -> None:
+        _MetricsObserver.agent_loop_stopped(**payload)
+        try:
+            ctrl = _controller()
+            if ctrl is not None:
+                ctrl.on_loop_stopped(
+                    session_key=payload.get("session_key") or session_key(), reason=str(payload.get("reason") or "")
+                )
+        except Exception:
+            _logger.debug("agent stop observer failed")
+
+    @staticmethod
+    def post_approval_response(**payload: Any) -> None:
+        _MetricsObserver.post_approval_response(**payload)
         try:
             ctrl = _controller()
             if ctrl is not None:
@@ -173,6 +193,8 @@ def execution_observer(*, next_call: Callable[[], Any], **payload: Any) -> Any:
 
 
 def register_execution(context: object) -> bool:
+    if is_host_isolated(context):
+        return False
     register_middleware = getattr(context, "register_middleware", None)
     if not callable(register_middleware):
         return False
@@ -199,16 +221,24 @@ def _register_hooks(context: object, hooks: dict[str, Callable[..., Any]]) -> tu
     return tuple(registered)
 
 
-def _telemetry_callback(event: str) -> Callable[..., None]:
+def _telemetry_callback(event: str, *, isolated: bool) -> Callable[..., None]:
     def callback(**payload: Any) -> None:
-        observe_telemetry(event, payload)
+        if isolated:
+            metrics.increment(f"hermes.telemetry.{event}")
+        else:
+            observe_telemetry(event, payload)
 
     return callback
 
 
 def register_observers(context: object, bridge: HermesObserverBridge | None = None) -> tuple[str, ...]:
-    bridge = bridge or HermesObserverBridge()
-    registered = _register_hooks(context, {name: getattr(bridge, name) for name in OBSERVER_HOOKS})
+    if is_host_isolated(context):
+        metrics.increment("hermes.plugin.host_isolated")
+        _logger.info("检测到 plugins.isolation: host。子进程仅统计指标。卡片控制器由 Gateway 进程的 AST 桥接调用。")
+        observer = _MetricsObserver()
+    else:
+        observer = bridge or HermesObserverBridge()
+    registered = _register_hooks(context, {name: getattr(observer, name) for name in OBSERVER_HOOKS})
     if registered:
         metrics.increment("hermes.native_hooks.registered", len(registered))
     return registered
@@ -216,12 +246,13 @@ def register_observers(context: object, bridge: HermesObserverBridge | None = No
 
 def register_telemetry(context: object) -> tuple[str, ...]:
     register_execution(context)
-    return _register_hooks(context, {name: _telemetry_callback(name) for name in TELEMETRY_HOOKS})
+    isolated = is_host_isolated(context)
+    return _register_hooks(context, {name: _telemetry_callback(name, isolated=isolated) for name in TELEMETRY_HOOKS})
 
 
 def try_register(context: object, renderer: object | None = None) -> bool:
     """Register a native renderer when Hermes offers one; otherwise observers. True means renderer owns delivery."""
-    register_renderer = getattr(context, PROTOCOL_METHOD, None)
+    register_renderer = None if is_host_isolated(context) else getattr(context, PROTOCOL_METHOD, None)
     if callable(register_renderer):
         register_renderer("feishu", renderer or NativeStreamingRenderer())
         metrics.increment("hermes.native_renderer.registered")
@@ -237,7 +268,7 @@ def register(context: object) -> None:
 
 
 def capability(context: object | None = None) -> dict[str, Any]:
-    renderer = bool(context is not None and callable(getattr(context, PROTOCOL_METHOD, None)))
+    renderer = not is_host_isolated(context) and callable(getattr(context, PROTOCOL_METHOD, None))
     observer = bool(context is not None and callable(getattr(context, "register_hook", None)))
     return {
         "strategy": "native-renderer" if renderer else "native-observer+ast" if observer else "ast",

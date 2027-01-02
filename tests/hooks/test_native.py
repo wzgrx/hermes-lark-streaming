@@ -58,6 +58,41 @@ def test_register_is_safe_without_hook_support() -> None:
     assert native.register(object()) is None
 
 
+@pytest.mark.parametrize("by_env", [False, True])
+def test_host_only_counts_events(
+    by_env: bool, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, details: Mock
+) -> None:
+    class RemotePluginContext(Context):
+        pass
+
+    monkeypatch.setenv("HERMES_PLUGIN_HOST_PROCESS", "1" if by_env else "0")
+    ctx = Context() if by_env else RemotePluginContext()
+    assert native.is_host_isolated() is by_env and native.is_host_isolated(ctx)
+    controller, renderer, middleware = Mock(), Mock(), Mock()
+    monkeypatch.setattr(native, "_controller", controller)
+    monkeypatch.setattr(ctx, native.PROTOCOL_METHOD, renderer, raising=False)
+    monkeypatch.setattr(ctx, "register_middleware", middleware, raising=False)
+    with caplog.at_level("INFO", logger="hermes_lark_streaming"):
+        native.register(ctx)
+    assert metrics.get("hermes.plugin.host_isolated") == 1 and "plugins.isolation: host" in caplog.text
+    ctx.hooks["agent_loop_stopped"](session_key="s")
+    ctx.hooks["post_approval_response"](choice="deny")
+    ctx.hooks["pre_api_request"]()
+    assert metrics.get("hermes.agent.stopped") == metrics.get("hermes.approval.deny") == 1
+    assert metrics.get("hermes.telemetry.pre_api_request") == 1
+    for callback in (controller, renderer, middleware, details):
+        callback.assert_not_called()
+
+
+def test_local_observers_still_notify_controller(controller: Mock) -> None:
+    ctx = Context()
+    native.register(ctx)
+    ctx.hooks["agent_loop_stopped"](session_key="s", reason="stop")
+    ctx.hooks["post_approval_response"](session_key="s")
+    controller.on_loop_stopped.assert_called_once_with(session_key="s", reason="stop")
+    controller.on_approval_settled.assert_called_once_with(session_key="s")
+
+
 def test_hook_registration_failure_is_isolated() -> None:
     class Flaky(Context):
         def register_hook(self, name: str, callback: Any) -> None:

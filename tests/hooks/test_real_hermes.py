@@ -131,7 +131,11 @@ def test_turn_hooks_follow_gateway_checks(installed: Path) -> None:
 
 
 async def test_queued_answer_keeps_history_and_honours_silence(controller: Mock) -> None:
-    controller.on_completed_wait = AsyncMock(return_value=True)
+    async def _done(**kwargs: Any) -> bool:
+        if isinstance(kwargs.get("outcome_out"), dict):
+            kwargs["outcome_out"]["media_delivered"] = True
+        return True
+    controller.on_completed_wait = AsyncMock(side_effect=_done)
     scope = {"turn_ctx": SimpleNamespace(event_message_id="m")}
     exec(
         "async def deliver(result, first_response, _silent):\n"

@@ -69,12 +69,16 @@ INJECTIONS: tuple[Injection, ...] = (
             Before("return await self._hmwa_deliver_turn_response("),
         ),
         snippets.complete,
-        ("on_message_completed_wait", "on_message_needs_text_fallback"),
+        ("on_message_aborted", "on_message_completed_wait", "on_message_needs_text_fallback"),
     ),
     Injection(
         "ABORT",
         GATEWAY_TURN,
-        (Before("self._hmwa_discard_stale_result(source,"),),
+        (
+            # The handler's finally also runs for public_error_reply and cancellation.
+            Before("# Restore session context variables to their pre-handler state"),
+            Before("self._hmwa_discard_stale_result(source,"),
+        ),
         snippets.abort,
         ("on_message_aborted",),
     ),

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from types import SimpleNamespace
 from typing import Any, ClassVar
@@ -10,8 +11,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from hermes_lark_streaming.hooks import snippets
+from hermes_lark_streaming.hooks.engine import render_block, resolve
+from hermes_lark_streaming.hooks.table import INJECTIONS
 
-from .conftest import indented
+from .conftest import HERMES_SOURCE, SOURCE_ENGINE, indented
 
 BRIDGE = "hermes_lark_streaming.hooks.bridge"
 
@@ -110,6 +113,16 @@ class TestThinking:
         with patch(f"{BRIDGE}.on_thinking_delta", return_value=True):
             assert self.run()("thought", ctx_with(), False, stts) is None
         assert [c.args[0] for c in stts.on_delta.call_args_list] == [None, "thought", None]
+
+    def test_card_delta_seals_interim_without_native_commentary(self, controller: MagicMock) -> None:
+        native, stts = SimpleNamespace(stream_deltas_enabled=True), MagicMock()
+        ctx = ctx_with(stream_consumer_holder=[native])
+        controller.on_answer.return_value = True
+        TestAnswer().run(True)("text", ctx)
+        assert self.run()("text", ctx, True, stts) is None
+        controller.on_thinking.assert_not_called()
+        stts.on_delta.assert_called_once_with(None)
+        assert self.run()("next", ctx, True, None) == "native"
 
     def test_already_streamed_is_skipped(self) -> None:
         with patch(f"{BRIDGE}.on_thinking_delta", return_value=True) as hook:
@@ -227,15 +240,63 @@ class TestComplete:
         assert done.await_args.kwargs["message_id"] == "deep"
 
     @pytest.mark.asyncio
-    async def test_text_fallback_clears_already_sent(self) -> None:
-        with (
-            patch(f"{BRIDGE}.on_message_completed_wait", new_callable=AsyncMock, return_value=False),
-            patch(f"{BRIDGE}.on_message_needs_text_fallback", return_value=True),
-        ):
-            result, response, _ = await self.run()(
-                {"already_sent": True}, SimpleNamespace(message_id="m"), "a", 1.0, "f"
-            )
-        assert "already_sent" not in result and response == "a"
+    async def test_proxy_delivery_skips_completion_and_fallback(self, controller: MagicMock) -> None:
+        result = {"already_sent": True, "_hermes_lark_completion_id": "deep"}
+        await self.run()(result, SimpleNamespace(message_id="m"), "a", 1.0, "f")
+        controller.on_completed_wait.assert_not_called()
+        controller.consume_text_fallback.assert_not_called()
+        controller.on_aborted.assert_called_once_with(message_id="deep")
+        assert result["already_sent"] is True
+
+    @pytest.mark.asyncio
+    async def test_projected_result_and_uncertain_receipt(self, controller: MagicMock) -> None:
+        async def finish(**kwargs: Any) -> bool:
+            kwargs["outcome_out"]["delivery_uncertain"] = True
+            return True
+
+        controller.on_completed_wait = AsyncMock(side_effect=finish)
+        result = {"completed": None, "answer_text": "kept", "error": "cut", "output_capped": True}
+        await self.run()(result, SimpleNamespace(message_id="m"), "reply", 1.0, "")
+        kw = controller.on_completed_wait.await_args.kwargs
+        assert kw["completed"] and kw["is_error"] and kw["answer_kept"] and kw["output_capped"]
+        assert kw["answer_text"] == "kept" and kw["error"] == "cut"
+        assert result["already_sent"] and result["delivery_uncertain"]
+
+
+@pytest.mark.parametrize("error", [RuntimeError, asyncio.CancelledError])
+async def test_abort_covers_handler_exits(controller: MagicMock, error: type[BaseException]) -> None:
+    injection = next(i for i in INJECTIONS if i.name == "ABORT")
+    source = """async def handle(event, error):
+    try:
+        raise error
+    except Exception as e:
+        return 'public_error_reply'
+    finally:
+        # Restore session context variables to their pre-handler state
+        pass
+"""
+    site = resolve(injection, source)
+    lines = source.splitlines(keepends=True)
+    lines.insert(site.index, render_block(injection, site.indent))
+    call = build("".join(lines))["handle"](SimpleNamespace(message_id="m"), error)
+    if error is asyncio.CancelledError:
+        with pytest.raises(asyncio.CancelledError):
+            await call
+    else:
+        assert await call == "public_error_reply"
+    controller.on_aborted.assert_called_once_with(message_id="m")
+
+
+@pytest.mark.skipif(not (HERMES_SOURCE / "gateway/run_turn.py").is_file(), reason="requires Hermes")
+def test_live_turn_cleanup_anchor() -> None:
+    plan = SOURCE_ENGINE.plan()
+    assert plan.ok, plan.errors
+    turn = plan.after[HERMES_SOURCE / "gateway/run_turn.py"]
+    assert turn.index("self._hmwa_agent_error_reply(") < turn.index("HERMES_LARK_ABORT_BEGIN")
+    missing = {i.name for i in SOURCE_ENGINE.table if not SOURCE_ENGINE.path(i.file).is_file()}
+    if missing:
+        pytest.skip(f"missing optional Hermes sources: {missing}")
+    assert not plan.skipped, plan.skipped
 
 
 class TestFollowup:
@@ -270,6 +331,27 @@ class TestFollowup:
         controller.on_completed_wait.assert_not_awaited()
         assert raw["final_response"] == "discarded" and delivery["final_response"] == "n"
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("receipt", [{}, {"media_delivered": False}])
+    async def test_failed_media_is_retried_without_text(self, controller: MagicMock, receipt: dict[str, bool]) -> None:
+        async def finish(**kwargs: Any) -> bool:
+            kwargs["outcome_out"].update(receipt)
+            return True
+
+        controller.on_completed_wait = AsyncMock(side_effect=finish)
+        fn = build("async def send(turn_ctx, result, first_response, _delivery_result):\n"
+                   f"{indented(snippets.followup_complete)}    return first_response, _already_streamed")["send"]
+        raw, delivery = {"runtime_reply": True, "completed": None}, {}
+        assert await fn(ctx_with(), raw, "MEDIA:file", delivery) == ("MEDIA:file", True)
+        assert not raw["media_already_delivered"] and not delivery["media_already_delivered"]
+        kw = controller.on_completed_wait.await_args.kwargs
+        assert kw["completed"] and kw["runtime_reply"] and not kw["answer_kept"]
+
+        media = "MEDIA:/tmp/report.pdf"
+        raw, delivery = await self.run()(ctx_with(), {"final_response": f"报告\n{media}"}, {"final_response": "报告"})
+        assert raw["media_already_delivered"] is delivery["media_already_delivered"] is False
+        assert raw["final_response"] == delivery["final_response"] == media
+
     def test_result_hook_carries_deepest_id(self, controller: MagicMock) -> None:
         ns = build(f"def carry(next_message_id, pending_event, followup_result):\n{indented(snippets.followup_result)}")
         deep: dict[str, Any] = {"_hermes_lark_completion_id": "deep"}
@@ -286,7 +368,7 @@ class TestCron:
             ", media_files=None" if media_in_scope else ""
         )
         source = (
-            f"def deliver(job, {params}):\n"
+            f"def deliver(job, {params}, for_failure=False):\n"
             "    unverified_targets = []\n"
             "    mirrored = []\n"
             "    def _maybe_mirror_cron_delivery(*args, **kwargs):\n        mirrored.append(args)\n"
@@ -320,8 +402,15 @@ class TestCron:
         assert hook.call_args.kwargs == {
             "chat_id": "oc_1", "content": "body", "loop": hook.call_args.kwargs["loop"], "task_name": "daily",
             "run_time": "2026-06-10T06:30:00+00:00", "job_id": "job-1", "media_files": [("/a", False)],
-            "execution_id": "exec-1",
+            "execution_id": "exec-1", "for_failure": False, "last_run_at": None, "started_at": None,
         }  # fmt: skip
+
+    def test_cron_failure_keeps_run_identity(self, controller: MagicMock) -> None:
+        job = {"id": "j", "started_at": 42, "last_run_at": 21}
+        self.runner()(job, [self.target()], "x", None, for_failure=True)
+        kw = controller.on_cron_deliver.call_args.kwargs
+        assert kw["for_failure"] and kw["job_id"] == "j" and kw["run_time"] == "42"
+        assert (kw["started_at"], kw["last_run_at"]) == (42, 21)
 
     def test_receipt_without_message_id_is_unverified(self) -> None:
         with patch(f"{BRIDGE}.on_cron_deliver", return_value=True):

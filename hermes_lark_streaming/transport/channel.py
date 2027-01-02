@@ -1,4 +1,4 @@
-"""Per-card write channel: one writer at a time, strictly increasing sequence, commit on success."""
+"""Per-card write channel with one writer at a time and strictly increasing sequences."""
 
 from __future__ import annotations
 
@@ -6,21 +6,16 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from typing import TypeVar
 
-from .errors import FeishuAPIError, SequenceConflictError
+from .errors import SequenceConflictError, is_definitely_rejected
 
 T = TypeVar("T")
-
-
-def _rejected_before_commit(exc: BaseException) -> bool:
-    """A Feishu error response (or a local limit check) proves the sequence was not consumed."""
-    return isinstance(exc, FeishuAPIError)
 
 
 class CardChannel:
     """Owns a CardKit ``card_id`` with its sequence counter and write lock.
 
-    The create call consumes sequence 1, so the first write uses 2. A write that fails leaves the counter
-    untouched, which lets the caller retry with the same sequence (and the same idempotency UUID).
+    The create call consumes sequence 1, so the first write uses 2. Only a confirmed rejection
+    allows the next write to reuse a sequence.
     """
 
     def __init__(self, card_id: str, *, sequence: int = 1) -> None:
@@ -31,7 +26,7 @@ class CardChannel:
 
     @property
     def sequence(self) -> int:
-        """Last committed sequence."""
+        """Last sequence considered spent, including ambiguous attempts."""
         return self._sequence
 
     async def write(self, op: Callable[[int], Awaitable[T]]) -> T:
@@ -53,7 +48,7 @@ class CardChannel:
                         raise
                     continue
                 except BaseException as exc:
-                    if not _rejected_before_commit(exc):
+                    if not is_definitely_rejected(exc):
                         self._sequence = seq
                     raise
                 self._sequence = seq

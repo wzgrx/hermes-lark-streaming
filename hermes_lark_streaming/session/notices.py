@@ -53,24 +53,39 @@ def _notice_route(
     )
 
 
+def _closing(session: Session) -> bool:
+    return session.finalizing or session.state.terminal
+
+
 class NoticeRouter:
     def __init__(self, controller: Controller) -> None:
         self._ctrl = controller
         # ids handed back to Hermes for notices folded into a card -> (session, timeline entry or None)
         self._notice_ids: dict[str, tuple[Session, Entry | None]] = {}
 
-    def _running_in(self, chat_id: str, thread_id: str | None = None) -> Session | None:
-        """The one card running in a chat, if it may take a notice: not waiting on an approval or a clarify
-        answer (those prompts must stay separate messages), not handed back to native delivery."""
+    def _running_in(self, route: ReplyRoute) -> Session | None:
+        """Resolve delayed busy notices by event id. Only unanchored notices may use chat/topic scope."""
         registry = self._ctrl._registry
         with registry.lock:
-            running = {
-                s for s in registry.sessions.values()
-                if s.chat_id == chat_id and not s.state.terminal and s.reply_route.thread_id == (thread_id or None)
-            }
-            if len(running) != 1:
-                return None  # the notice could belong to any of several people in the chat
-            session = running.pop()
+            if route.message_id is not None:
+                # The registry also indexes anchor_id and folded events. A stale id must stay native.
+                session = registry.sessions.get(route.message_id)
+                if session is None or session.chat_id != route.chat_id:
+                    return None
+                if route.thread_id and session.reply_route.thread_id != route.thread_id:
+                    return None
+                if _closing(session):
+                    return None
+            else:
+                if route.reply_in_thread and not route.thread_id:
+                    return None  # no topic to scope the fallback
+                running = {
+                    s for s in registry.sessions.values()
+                    if s.chat_id == route.chat_id and not _closing(s) and s.reply_route.thread_id == route.thread_id
+                }
+                if len(running) != 1:
+                    return None
+                session = running.pop()
             if session.state is State.PAUSED or session.message_id in registry.fallback:
                 return None
         if session.guard is not None and session.guard.should_skip("hook"):
@@ -83,6 +98,8 @@ class NoticeRouter:
     ) -> str | None:
         """Every plain message Hermes sends to a Feishu chat: a recovered reply becomes a card, a short notice
         a line in the running card; ``None`` lets the adapter send it itself."""
+        if (metadata or {}).get("notify"):
+            return None
         if isinstance(content, str) and content.startswith(_RECOVERED):
             return await self._recovered_card(
                 chat_id, content, reply_to=reply_to, thread_id=thread_id,
@@ -131,13 +148,15 @@ class NoticeRouter:
         """Hermes is about to post a plain message into a chat whose card is running (a busy ack, the
         memory-recall line, a process receipt, a credits notice). Keep it in the card as a grey line and
         hand back an id for later edits; ``None`` lets the message go out as usual."""
+        if (metadata or {}).get("notify"):
+            return None  # Feishu owns formal notifications, even short replies.
         if not self._ctrl.enabled or not chat_id or not isinstance(content, str):
             return None
         text = content.strip()
         if not text or len(text) > _NOTICE_MAX_CHARS or text.count("\n") >= _NOTICE_MAX_LINES:
             return None
         route = _notice_route(chat_id, reply_to, thread_id, reply_in_thread, metadata)
-        session = self._running_in(chat_id, route.thread_id)
+        session = self._running_in(route)
         if session is None:
             return None
         note_id = f"lark-notice-{uuid.uuid4().hex[:16]}"
@@ -201,7 +220,7 @@ class NoticeRouter:
         if found is None:
             return False
         session, entry = found
-        if entry is not None and not session.state.terminal and isinstance(content, str) and content.strip():
+        if entry is not None and not _closing(session) and isinstance(content, str) and content.strip():
             with session.lock:
                 entry.text = content.strip()[:_NOTICE_MAX_CHARS]
             self._ctrl._wake(session)
@@ -213,7 +232,7 @@ class NoticeRouter:
         if found is None:
             return False
         session, entry = found
-        if entry is not None and not session.state.terminal:
+        if entry is not None and not _closing(session):
             with session.lock:
                 entry.text = ""
             self._ctrl._wake(session)

@@ -1,7 +1,7 @@
 """CardKit / IM client over lark-oapi.
 
 Every CardKit mutation takes a :class:`CardChannel`, so the sequence is allocated under the card's write
-lock and committed only when the call succeeds. Request UUIDs are derived from (operation, card, sequence,
+lock and spent on success or an ambiguous outcome. Request UUIDs are derived from (operation, card, sequence,
 payload), which keeps retries -- including after a process restart -- idempotent.
 """
 
@@ -58,7 +58,7 @@ from .errors import (
     FeishuAPIError,
     api_error,
 )
-from .limits import compact_card, inspect_card
+from .limits import compact_card, encode_card_json, inspect_card
 from .reply_route import is_thread_id
 from .telemetry import metrics
 
@@ -127,7 +127,7 @@ def _card_dumps(card: dict[str, Any]) -> str:
         )
     if prepared != card:
         metrics.increment("card.compacted")
-    return json.dumps(prepared, ensure_ascii=False)
+    return encode_card_json(prepared)
 
 
 def _check(response: Any, operation: str) -> None:

@@ -1,6 +1,14 @@
 # 更新记录
 
 
+## 1.18.0 - 2027-01-02
+
+- 全面适配 Hermes Core `97a4ab0a5517`（+3,257 commits）与官方 Feishu 插件 `d03e252e8e5a`，修复 18 项 P1 语义/竞态缺陷并完成核心模块拆薄重构（经 Astra 6.3 审计与 `xhigh` 终审）。
+- 投递去重与终态对齐：修复 CardKit 消费流式正文后触发原生 `on_commentary` 双发与代理流 `already_sent` 重复建卡；对齐 Core `classify_turn_outcome` / `kept_answer_text`（透传 `answer_text`、`runtime_reply`、`error`、`completed=None`、`output_capped`）；接入 Core `delivery_uncertain` 补发台账；`ABORT` 迁入 `finally` 覆盖 `public_error_reply` 异常与取消路径；仅对确认发送成功的附件标记 `media_already_delivered`。
+- 飞书官方插件与异步通知协同：尊重 `metadata.notify` 放行官方 `_reply_card_payload` 正式回复；异步 `send_beside_reader` busy notice 绑定事件别名并拒绝 `finalizing`/终态会话；子代理缺身份或超 12 上限时返回 `False` 放行官方 `format_subagent_complete_failure`，并原子刷新快照至停靠窗口期间抵达的子代理完成事件；Cron 缺 `execution_id` 时使用任务 ID + 时间/内容特征 + 结果类别联合去重键。
+- 管道拆薄与状态机加固：拆薄 `session/pipeline.py`（653→449 行，抽出 `session/rollover.py`），换卡失败按标签对象身份回滚避免误删并发新正文；`session/state.py` 按回答分段身份对账防止插入通知后重复追加正文，终态/封卡/刷新统一清理 `blocks` 与 `answers` 的 `MEDIA:` 路径；传输层仅明确被拒时复用序号（2200/UNKNOWN 不复用）并统一紧凑 JSON 序列化 `encode_card_json`；`hooks/engine.py` 实现全量预检+语法编译+原子落盘事务恢复；`hooks/native.py` 识别 `plugins.isolation: host` 子进程边界。
+- 兼容与明细精度：`compat/nested_reset.py` 校验未来有限时间戳；`compat/log_safety.py` 与 Feishu `d03e252e8e5a` 脱敏幂等协作；`details/pool.py` + `collector.py` 按账户精确归因冷却状态；统一 `requires_hermes: ">=0.22.5"` 并更新 CI 飞书基线至 `d03e252e8e5a`。
+
 ## 1.17.1 - 2026-12-30
 
 - Fix `BG_DELIVER` hook injection ordering on Hermes `d4e38ee1+` so background delivery runs after Hermes prompt/response sanitization and reuses sanitized `preview`, preserving legacy-layout compatibility (verified via Astra 6.3 `xhigh` gate).

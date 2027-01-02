@@ -1,6 +1,6 @@
 name: hermes-lark-streaming
-version: 1.17.1
-requires_hermes: ">=0.22"
+version: 1.18.0
+requires_hermes: ">=0.22.5"
 description: "Feishu/Lark CardKit streaming integration for Hermes Gateway"
 author: "wzgrx"
 kind: standalone
